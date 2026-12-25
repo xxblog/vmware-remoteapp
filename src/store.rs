@@ -41,6 +41,264 @@ fn root_dir_cached() -> &'static Path {
     })
 }
 
+/// 返回用户本地数据根目录（供设置页一键打开数据目录）
+pub fn data_root_dir() -> PathBuf {
+    root_dir_cached().to_path_buf()
+}
+
+/// 固定稳定的启动器镜像目录（`%APPDATA%\VMware-RemoteApp-Studio\bin\`）
+fn stable_bin_dir_from(root: &Path) -> PathBuf {
+    root.join("bin")
+}
+
+/// 固定稳定的启动器可执行文件路径（桌面快捷方式与开机自启统一指向此路径，原文件移动/删除永不失效）
+pub fn stable_launcher_exe_path() -> PathBuf {
+    stable_bin_dir_from(root_dir_cached()).join("vmware-remoteapp.exe")
+}
+
+/// 返回可供快捷方式 / 开机自启写入的稳定可执行路径（优先固定副本，未就绪时安全回退当前 exe）
+pub fn effective_stable_exe_path() -> Result<PathBuf, String> {
+    let mirror = stable_launcher_exe_path();
+    if mirror.is_file() {
+        return Ok(mirror);
+    }
+    std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MirrorMeta {
+    version: (u32, u32, u32),
+    mtime_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorDecision {
+    /// 字节完全一致，无需覆盖写盘
+    UpToDate,
+    /// 当前二进制更新（或镜像不存在/元数据损坏），需热替换升级镜像
+    UpgradeMirror,
+    /// 当前二进制明确旧于镜像（低版本，或同版本更旧编译），拒绝降级覆盖
+    KeepNewerMirror,
+}
+
+/// 启动时稳定镜像同步结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorSyncOutcome {
+    /// 当前进程本身就是固定目录里的副本
+    RunningFromMirror(PathBuf),
+    /// 外部位置启动，镜像已就绪（或刚完成热替换升级），应由固定副本接管运行
+    RelaunchFromMirror { mirror_exe: PathBuf, upgraded: bool },
+    /// 检测到误启动了旧版 exe（版本号或同版构建时间落后于固定副本），拒绝降级并直接转交新版
+    DelegateToNewerMirror(PathBuf),
+    /// 开发调试构建或受环境限制时回退原地运行（保证程序绝不因镜像失败而无法打开）
+    FallbackCurrent(PathBuf),
+}
+
+fn normalize_path_cmp_key(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let core = raw.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_mirror_meta(meta_path: &Path) -> Option<MirrorMeta> {
+    let text = fs::read_to_string(meta_path).ok()?;
+    let mut version = None;
+    let mut mtime_secs = None;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("version=") {
+            version = parse_semver(v);
+        } else if let Some(m) = line.trim().strip_prefix("mtime_secs=") {
+            mtime_secs = m.trim().parse::<u64>().ok();
+        }
+    }
+    Some(MirrorMeta {
+        version: version?,
+        mtime_secs: mtime_secs.unwrap_or(0),
+    })
+}
+
+fn write_mirror_meta(meta_path: &Path, version_str: &str, mtime_secs: u64) {
+    let body = format!("version={}\nmtime_secs={}\n", version_str.trim(), mtime_secs);
+    let _ = fs::write(meta_path, body);
+}
+
+/// 纯函数决策：是否升级固定镜像，还是拒绝降级转交固定镜像
+fn decide_mirror_action(
+    mirror_exists: bool,
+    bytes_equal: bool,
+    cur_ver: (u32, u32, u32),
+    cur_mtime: u64,
+    mirror_meta: Option<MirrorMeta>,
+) -> MirrorDecision {
+    if !mirror_exists {
+        return MirrorDecision::UpgradeMirror;
+    }
+    if bytes_equal {
+        return MirrorDecision::UpToDate;
+    }
+    let Some(meta) = mirror_meta else {
+        // 元数据缺失时允许用当前版本自愈同步
+        return MirrorDecision::UpgradeMirror;
+    };
+    if cur_ver > meta.version {
+        MirrorDecision::UpgradeMirror
+    } else if cur_ver < meta.version {
+        MirrorDecision::KeepNewerMirror
+    } else if cur_mtime >= meta.mtime_secs {
+        // 同版本号但重新编译（如本地修复/补丁构建）：仅较新或同时间构建允许覆盖
+        MirrorDecision::UpgradeMirror
+    } else {
+        MirrorDecision::KeepNewerMirror
+    }
+}
+
+fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (fs::read(a), fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+/// 清理固定镜像目录下不再被占用的 `.old` / `.tmp` 残留文件
+fn cleanup_stale_mirror_files_in(bin_dir: &Path) {
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".old") || lower.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn cleanup_stale_mirror_files() {
+    cleanup_stale_mirror_files_in(&stable_bin_dir_from(root_dir_cached()));
+}
+
+/// Windows 无锁热替换正在运行的 `.exe`：
+/// 1. 先复制到同目录 `.tmp`；
+/// 2. 尝试原子替换目标；若目标正被旧进程占用，则利用 Windows 允许重命名运行中可执行文件的特性，
+///    将旧目标移至 `.old` 后再把 `.tmp` 原子上位，彻底避免“文件正在被使用”失败。
+fn hot_replace_executable(src_exe: &Path, dst_exe: &Path) -> Result<(), String> {
+    ensure_parent_dir(dst_exe);
+    let bin_dir = dst_exe
+        .parent()
+        .ok_or_else(|| "Invalid mirror directory".to_string())?;
+    let stamp = &uuid::Uuid::new_v4().to_string()[..8];
+    let tmp_path = bin_dir.join(format!("vmware-remoteapp.{}.tmp", stamp));
+    fs::copy(src_exe, &tmp_path).map_err(|e| format!("复制镜像临时文件失败: {}", e))?;
+
+    if win_api::atomic_replace_file(&tmp_path, dst_exe).is_ok() {
+        return Ok(());
+    }
+
+    // 目标文件被旧进程占用：先将旧目标改名让位（Windows 允许同卷重命名运行中的 exe）
+    if dst_exe.exists() {
+        let old_path = bin_dir.join(format!("vmware-remoteapp.{}.old", stamp));
+        if let Err(e) = fs::rename(dst_exe, &old_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("无法为新版让位旧镜像: {}", e));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, dst_exe) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入新版镜像失败: {}", e));
+    }
+    Ok(())
+}
+
+fn sync_mirror_with_paths(
+    cur_exe: &Path,
+    root_dir: &Path,
+    cur_ver_str: &str,
+) -> MirrorSyncOutcome {
+    let bin_dir = stable_bin_dir_from(root_dir);
+    cleanup_stale_mirror_files_in(&bin_dir);
+    let mirror_exe = bin_dir.join("vmware-remoteapp.exe");
+    let meta_path = bin_dir.join("mirror.meta");
+
+    if normalize_path_cmp_key(cur_exe) == normalize_path_cmp_key(&mirror_exe) {
+        // 确保运行中的固定副本自身也有最新元数据（兼容首次人工拷贝场景）
+        if read_mirror_meta(&meta_path).is_none() {
+            write_mirror_meta(&meta_path, cur_ver_str, file_mtime_secs(cur_exe));
+        }
+        return MirrorSyncOutcome::RunningFromMirror(mirror_exe);
+    }
+
+    let cur_ver = parse_semver(cur_ver_str).unwrap_or((1, 0, 0));
+    let cur_mtime = file_mtime_secs(cur_exe);
+    let mirror_exists = mirror_exe.is_file();
+    let bytes_equal = mirror_exists && files_have_identical_bytes(cur_exe, &mirror_exe);
+    let mirror_meta = mirror_exists.then(|| read_mirror_meta(&meta_path)).flatten();
+
+    match decide_mirror_action(mirror_exists, bytes_equal, cur_ver, cur_mtime, mirror_meta) {
+        MirrorDecision::UpToDate => {
+            if mirror_meta.is_none() {
+                write_mirror_meta(&meta_path, cur_ver_str, cur_mtime);
+            }
+            MirrorSyncOutcome::RelaunchFromMirror {
+                mirror_exe,
+                upgraded: false,
+            }
+        }
+        MirrorDecision::UpgradeMirror => match hot_replace_executable(cur_exe, &mirror_exe) {
+            Ok(()) => {
+                write_mirror_meta(&meta_path, cur_ver_str, cur_mtime);
+                MirrorSyncOutcome::RelaunchFromMirror {
+                    mirror_exe,
+                    upgraded: true,
+                }
+            }
+            Err(_) => MirrorSyncOutcome::FallbackCurrent(cur_exe.to_path_buf()),
+        },
+        MirrorDecision::KeepNewerMirror => MirrorSyncOutcome::DelegateToNewerMirror(mirror_exe),
+    }
+}
+
+/// 同步当前可执行文件到固定稳定目录（`%APPDATA%\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe`）
+/// - 自动处理高版本升级热替换、防旧版降级覆盖、同版更新识别；
+/// - `target\debug\` 开发调试运行或设置 `VMRA_NO_MIRROR=1` 时自动跳过，避免干扰本地开发调试。
+pub fn sync_stable_runtime_mirror() -> MirrorSyncOutcome {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return MirrorSyncOutcome::FallbackCurrent(PathBuf::new());
+    };
+    if std::env::var_os("VMRA_NO_MIRROR").is_some() {
+        return MirrorSyncOutcome::FallbackCurrent(cur_exe);
+    }
+    let norm_cur = normalize_path_cmp_key(&cur_exe);
+    if norm_cur.contains(r"\target\debug\") {
+        return MirrorSyncOutcome::FallbackCurrent(cur_exe);
+    }
+    sync_mirror_with_paths(&cur_exe, root_dir_cached(), env!("CARGO_PKG_VERSION"))
+}
+
 fn ensure_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -640,5 +898,115 @@ mod tests {
             !vm_sandbox_path(&ghost_id).exists(),
             "只读查询与清理操作绝不应创建幽灵目录"
         );
+    }
+
+    #[test]
+    fn test_stable_mirror_version_decisions_and_hot_replace() {
+        assert_eq!(parse_semver("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_semver("v1.2.3-beta.1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("2.1"), Some((2, 1, 0)));
+        assert_eq!(parse_semver("bad"), None);
+
+        let v100 = MirrorMeta {
+            version: (1, 0, 0),
+            mtime_secs: 1000,
+        };
+        let v110 = MirrorMeta {
+            version: (1, 1, 0),
+            mtime_secs: 2000,
+        };
+
+        // 首次安装镜像
+        assert_eq!(
+            decide_mirror_action(false, false, (1, 0, 0), 1000, None),
+            MirrorDecision::UpgradeMirror
+        );
+        // 完全相同字节跳过写盘
+        assert_eq!(
+            decide_mirror_action(true, true, (1, 0, 0), 1000, Some(v100)),
+            MirrorDecision::UpToDate
+        );
+        // 高版本自动升级
+        assert_eq!(
+            decide_mirror_action(true, false, (1, 1, 0), 1500, Some(v100)),
+            MirrorDecision::UpgradeMirror
+        );
+        // 误点旧版本严格拒绝降级
+        assert_eq!(
+            decide_mirror_action(true, false, (1, 0, 0), 9999, Some(v110)),
+            MirrorDecision::KeepNewerMirror
+        );
+        // 同版本较新编译允许更新，同版本更旧编译拒绝倒退
+        assert_eq!(
+            decide_mirror_action(true, false, (1, 0, 0), 1005, Some(v100)),
+            MirrorDecision::UpgradeMirror
+        );
+        assert_eq!(
+            decide_mirror_action(true, false, (1, 0, 0), 900, Some(v100)),
+            MirrorDecision::KeepNewerMirror
+        );
+
+        // 端到端文件系统测试：首次同步 -> 同字节免写 -> 高版本热替换 -> 旧版本拒降级转交新版
+        let tmp_root =
+            std::env::temp_dir().join(format!("vmra_mirror_test_{}", uuid::Uuid::new_v4()));
+        let ext_dir = tmp_root.join("downloads");
+        let data_dir = tmp_root.join("appdata");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let exe_v1 = ext_dir.join("v1.exe");
+        let exe_v2 = ext_dir.join("v2.exe");
+        fs::write(&exe_v1, b"VMRA_BIN_V1_PAYLOAD").unwrap();
+        fs::write(&exe_v2, b"VMRA_BIN_V2_PAYLOAD_NEW").unwrap();
+
+        let mirror_exe = stable_bin_dir_from(&data_dir).join("vmware-remoteapp.exe");
+
+        // 1. 首次 v1 同步
+        let r1 = sync_mirror_with_paths(&exe_v1, &data_dir, "1.0.0");
+        assert_eq!(
+            r1,
+            MirrorSyncOutcome::RelaunchFromMirror {
+                mirror_exe: mirror_exe.clone(),
+                upgraded: true,
+            }
+        );
+        assert_eq!(fs::read(&mirror_exe).unwrap(), b"VMRA_BIN_V1_PAYLOAD");
+
+        // 2. 再次运行相同 v1 -> 无需覆盖升级
+        let r2 = sync_mirror_with_paths(&exe_v1, &data_dir, "1.0.0");
+        assert_eq!(
+            r2,
+            MirrorSyncOutcome::RelaunchFromMirror {
+                mirror_exe: mirror_exe.clone(),
+                upgraded: false,
+            }
+        );
+
+        // 3. 运行本身就是镜像 -> RunningFromMirror
+        let r3 = sync_mirror_with_paths(&mirror_exe, &data_dir, "1.0.0");
+        assert_eq!(r3, MirrorSyncOutcome::RunningFromMirror(mirror_exe.clone()));
+
+        // 4. 运行高版本 v1.1.0 -> 自动升级镜像
+        let r4 = sync_mirror_with_paths(&exe_v2, &data_dir, "1.1.0");
+        assert_eq!(
+            r4,
+            MirrorSyncOutcome::RelaunchFromMirror {
+                mirror_exe: mirror_exe.clone(),
+                upgraded: true,
+            }
+        );
+        assert_eq!(fs::read(&mirror_exe).unwrap(), b"VMRA_BIN_V2_PAYLOAD_NEW");
+
+        // 5. 误点旧版 v1.0.0 -> 拒绝降级，直接转交运行固定副本 v1.1.0
+        let r5 = sync_mirror_with_paths(&exe_v1, &data_dir, "1.0.0");
+        assert_eq!(
+            r5,
+            MirrorSyncOutcome::DelegateToNewerMirror(mirror_exe.clone())
+        );
+        assert_eq!(
+            fs::read(&mirror_exe).unwrap(),
+            b"VMRA_BIN_V2_PAYLOAD_NEW",
+            "旧版本绝不得覆盖固定副本中的高版本"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

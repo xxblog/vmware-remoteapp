@@ -33,7 +33,7 @@ fn cand_dedup_key(c: &GuestCandidateApp) -> String {
 fn published_app_from_candidate(alias: String, c: &GuestCandidateApp) -> PublishedApp {
     PublishedApp {
         alias,
-        name: c.name.clone(),
+        name: i18n::builtin_tool_display_name(&c.name).to_string(),
         path: c.path.clone(),
         icon_png_b64: c.icon_png_b64.clone(),
         pinned: false,
@@ -83,6 +83,9 @@ fn filter_candidate_indices(items: &[GuestCandidateApp], filter_lower: &str) -> 
         .enumerate()
         .filter(|(_, c)| {
             c.name.to_lowercase().contains(filter_lower)
+                || i18n::builtin_tool_alt_name(&c.name)
+                    .map(|alt| alt.to_lowercase().contains(filter_lower))
+                    .unwrap_or(false)
                 || c.path.to_lowercase().contains(filter_lower)
                 || c.cmdline.to_lowercase().contains(filter_lower)
         })
@@ -107,7 +110,8 @@ fn build_batch_publish_apps(
         if !selected_keys.contains(&c_key) || published_keys.contains(&c_key) {
             continue;
         }
-        let base = sanitize_alias(&c.name);
+        let disp_name = i18n::builtin_tool_display_name(&c.name);
+        let base = sanitize_alias(disp_name);
         let alias = if !used_aliases.contains(&base.to_ascii_lowercase()) {
             base
         } else {
@@ -637,7 +641,8 @@ fn ui_discover_candidate_list(
                         }
                     }
 
-                    draw_app_icon_or_placeholder(&mut row_ui, 26.0, tex, &cand.name);
+                    let cand_display_name = i18n::builtin_tool_display_name(&cand.name);
+                    draw_app_icon_or_placeholder(&mut row_ui, 26.0, tex, cand_display_name);
                     row_ui.add_space(4.0);
 
                     let right_reserve = if already {
@@ -657,7 +662,7 @@ fn ui_discover_candidate_list(
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&cand.name)
+                                        egui::RichText::new(cand_display_name)
                                             .size(13.0)
                                             .strong()
                                             .color(CmdPalette::TEXT_1),
@@ -747,7 +752,8 @@ fn ui_discover_candidate_list(
             .and_then(|r| r.items.get(c_idx))
             .cloned()
         {
-            let alias = unique_alias(&app.store.vms[vm_idx].published_apps, &c.name);
+            let disp_name = i18n::builtin_tool_display_name(&c.name);
+            let alias = unique_alias(&app.store.vms[vm_idx].published_apps, disp_name);
             let pa = published_app_from_candidate(alias, &c);
             let vm = app.store.vms[vm_idx].clone();
             app.publish_apps_batch(vm, vec![pa], ctx.clone());

@@ -6,6 +6,8 @@
 
 **像打开本机软件一样，直接运行 VMware 虚拟机里的任意 Windows 程序 —— 无需打开笨重的整个虚拟机桌面，也无需往虚拟机里安装任何软件。**
 
+<sub>轻量级 <b>VMware Unity 替代方案</b> · <b>Windows 宿主机版 WinApps</b></sub>
+
 [![Latest Release](https://img.shields.io/github/v/release/xxblog/vmware-remoteapp?style=flat-square&color=6E7BF2&label=最新版本)](https://github.com/xxblog/vmware-remoteapp/releases)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/xxblog/vmware-remoteapp/ci.yml?style=flat-square&label=自动构建)](https://github.com/xxblog/vmware-remoteapp/actions)
 [![Platform](https://img.shields.io/badge/宿主机-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/xxblog/vmware-remoteapp/releases)
@@ -148,10 +150,11 @@
 
 ```text
 %APPDATA%\VMware-RemoteApp-Studio\
-├── store.json              # 虚拟机配置、预设、语言与界面偏好（原子写盘）
+├── bin\vmware-remoteapp.exe  # 固定启动器副本（原单文件随意移动或删除，桌面快捷方式与开机自启永不失效）
+├── store.json                # 虚拟机配置、预设、语言与界面偏好（原子写盘）
 └── vms\<vm_id>\
-    ├── icons\              # 提取的应用 .png / .ico 图标与自定义虚拟机徽标
-    └── rdp\                # 运行期动态生成的 UTF-16 LE BOM .rdp 文件
+    ├── icons\                # 提取的应用 .png / .ico 图标与自定义虚拟机徽标
+    └── rdp\                  # 运行期动态生成的 UTF-16 LE BOM .rdp 文件
 ```
 
 </details>

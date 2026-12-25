@@ -45,6 +45,14 @@ pub fn ui_vm_health(
         return;
     }
 
+    let rdp_port = app
+        .store
+        .vms
+        .iter()
+        .find(|v| v.id == vm_id)
+        .map(|v| v.rdp_port)
+        .unwrap_or(crate::model::DEFAULT_RDP_PORT);
+
     if let Some(items) = app.health_by_vm.get(vm_id) {
         let ok_cnt = items.iter().filter(|x| x.level == "ok").count();
         let issue_cnt = items.len().saturating_sub(ok_cnt);
@@ -133,18 +141,20 @@ pub fn ui_vm_health(
                             let body_w = (card_w - icon_col_w - icon_gap - pill_col_w - pill_gap)
                                 .max(140.0);
 
+                            let (item_title, item_detail) =
+                                i18n::localize_health_item(item, rdp_port);
                             let num_galley = ui.painter().layout_no_wrap(
                                 format!("{:02}", idx + 1),
                                 egui::FontId::monospace(11.0),
                                 CmdPalette::TEXT_3,
                             );
                             let title_galley = ui.painter().layout_no_wrap(
-                                item.title.clone(),
+                                item_title.into_owned(),
                                 egui::FontId::proportional(13.0),
                                 CmdPalette::TEXT_1,
                             );
                             let detail_galley = ui.painter().layout(
-                                item.detail.clone(),
+                                item_detail.into_owned(),
                                 egui::FontId::proportional(11.5),
                                 CmdPalette::TEXT_2,
                                 body_w,

@@ -7,7 +7,7 @@ use crate::win_api::ffi::{
     get_window_user_data, set_window_user_data, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetMessageW, GetModuleHandleW, MsgW, PostQuitMessage, RegisterClassExW,
     TranslateMessage, WndClassExW, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_TRAY_FORCE_EXIT, WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ const SM_CYSMICON: i32 = 50;
 const IDI_APPLICATION_ID: usize = 32512;
 
 const TRAY_ICON_UID: u32 = 1;
-const TRAY_CLASS_NAME: &str = "VmraCommandTrayHostClass";
+pub(crate) const TRAY_CLASS_NAME: &str = "VmraCommandTrayHostClass";
 const TRAY_TOOLTIP: &str = "VMware RemoteApp Studio";
 const MENU_CMD_ID_BASE: u32 = 100;
 const TRAY_QUICK_LIMIT: usize = 24;
@@ -200,17 +200,13 @@ impl TraySnapshot {
         h
     }
 
-    /// 挑选顶层托盘速启应用：先借用筛选排序并截断，避免无谓全量深拷贝
+    /// 挑选顶层托盘速启应用：仅展示用户收藏置顶的应用（无收藏时不显示速启区）
     fn quick_launch_apps(&self, limit: usize) -> Vec<&TrayAppEntry> {
-        let has_pinned = self
-            .vms
-            .iter()
-            .any(|v| v.apps.iter().any(|a| a.pinned));
         let mut refs: Vec<&TrayAppEntry> = self
             .vms
             .iter()
             .flat_map(|v| v.apps.iter())
-            .filter(|a| !has_pinned || a.pinned)
+            .filter(|a| a.pinned)
             .collect();
         refs.sort_by(|a, b| {
             b.last_launched_ts
@@ -447,9 +443,9 @@ fn build_tray_menu_spec(
             root_items.push(TrayMenuItem::Action {
                 id: sus_all_id,
                 label: if i18n::is_en() {
-                    format!("Suspend All Running ({})", cnt)
+                    format!("Suspend All ({})", cnt)
                 } else {
-                    format!("挂起全部运行中 ({})", cnt)
+                    format!("全部挂起 ({})", cnt)
                 },
                 starred: false,
                 enabled: true,
@@ -459,9 +455,9 @@ fn build_tray_menu_spec(
             root_items.push(TrayMenuItem::Action {
                 id: shut_all_id,
                 label: if i18n::is_en() {
-                    format!("Shut Down All Running ({})", cnt)
+                    format!("Shut Down All ({})", cnt)
                 } else {
-                    format!("关机全部运行中 ({})", cnt)
+                    format!("全部关机 ({})", cnt)
                 },
                 starred: false,
                 enabled: true,
@@ -758,6 +754,33 @@ fn should_fast_exit_from_tray(main_visible: bool, main_iconic: bool) -> bool {
     !main_visible || main_iconic
 }
 
+unsafe fn perform_graceful_app_exit(hwnd: *mut c_void, state: &mut TrayThreadState) {
+    ensure_tray_icon_state(hwnd, state, false);
+    state.allow_real_exit.store(true, Ordering::SeqCst);
+    let main_visible = win_api::is_window_visible_hwnd(state.main_hwnd);
+    let main_iconic = win_api::is_window_iconic_hwnd(state.main_hwnd);
+    if should_fast_exit_from_tray(main_visible, main_iconic) {
+        // 主窗口隐藏在托盘或最小化时，Windows 不会向其投递 WM_PAINT，eframe 无法唤醒 update() 响应关闭；
+        // 先等待可能进行中的写盘安全落盘，再销毁托盘宿主窗口并退出进程，由内核立刻释放单实例互斥锁。
+        crate::store::flush_pending_store_io();
+        set_window_user_data(hwnd, 0);
+        let _ = DestroyWindow(hwnd);
+        std::process::exit(0);
+    }
+    let _ = state.event_tx.send(TrayEvent::RequestExit);
+    state
+        .ctx
+        .send_viewport_cmd(egui::ViewportCommand::Close);
+    state.ctx.request_repaint();
+    win_api::post_close_hwnd(state.main_hwnd);
+    // 兜底安全阀：即使主窗口在退出途中被遮挡/最小化导致 WM_PAINT 延迟，也确保 600ms 内彻底退出不留僵尸
+    thread::spawn(|| {
+        thread::sleep(std::time::Duration::from_millis(600));
+        crate::store::flush_pending_store_io();
+        std::process::exit(0);
+    });
+}
+
 unsafe fn execute_tray_menu_action(
     hwnd: *mut c_void,
     state: &mut TrayThreadState,
@@ -802,30 +825,7 @@ unsafe fn execute_tray_menu_action(
             );
         }
         TrayMenuAction::Exit => {
-            ensure_tray_icon_state(hwnd, state, false);
-            state.allow_real_exit.store(true, Ordering::SeqCst);
-            let main_visible = win_api::is_window_visible_hwnd(state.main_hwnd);
-            let main_iconic = win_api::is_window_iconic_hwnd(state.main_hwnd);
-            if should_fast_exit_from_tray(main_visible, main_iconic) {
-                // 主窗口隐藏在托盘或最小化时，Windows 不会向其投递 WM_PAINT，eframe 无法唤醒 update() 响应关闭；
-                // 先等待可能进行中的写盘安全落盘，再销毁托盘宿主窗口并退出进程，由内核立刻释放单实例互斥锁。
-                crate::store::flush_pending_store_io();
-                set_window_user_data(hwnd, 0);
-                let _ = DestroyWindow(hwnd);
-                std::process::exit(0);
-            }
-            let _ = state.event_tx.send(TrayEvent::RequestExit);
-            state
-                .ctx
-                .send_viewport_cmd(egui::ViewportCommand::Close);
-            state.ctx.request_repaint();
-            win_api::post_close_hwnd(state.main_hwnd);
-            // 兜底安全阀：即使主窗口在退出途中被遮挡/最小化导致 WM_PAINT 延迟，也确保 600ms 内彻底退出不留僵尸
-            thread::spawn(|| {
-                thread::sleep(std::time::Duration::from_millis(600));
-                crate::store::flush_pending_store_io();
-                std::process::exit(0);
-            });
+            perform_graceful_app_exit(hwnd, state);
         }
     }
 }
@@ -891,6 +891,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_context_menu(hwnd, state_ptr),
                     _ => {}
                 }
+                return 0;
+            }
+            WM_TRAY_FORCE_EXIT => {
+                perform_graceful_app_exit(hwnd, &mut *state_ptr);
                 return 0;
             }
             WM_TRAY_SHUTDOWN => {
@@ -1061,8 +1065,11 @@ mod tests {
         store.vms[0].published_apps[1].pinned = false;
         let snap2 = TraySnapshot::from_store(&store, &state_map);
         let quick2 = snap2.quick_launch_apps(8);
-        assert_eq!(quick2.len(), 2);
-        assert_eq!(quick2[0].alias, "edge");
+        assert!(quick2.is_empty());
+        let (items_unpinned, _) = build_tray_menu_spec(&snap2, true);
+        assert!(!items_unpinned
+            .iter()
+            .any(|it| matches!(it, TrayMenuItem::ScrollGroup { .. })));
 
         let sig1 = TraySnapshot::compute_signature(&store, &state_map);
         let sig2 = TraySnapshot::compute_signature(&store, &state_map);

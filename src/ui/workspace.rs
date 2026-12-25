@@ -566,7 +566,11 @@ pub fn ui_global_settings_workspace(
                 .show(ui, |ui| {
                     ui.set_width(full_w);
 
-                    // 卡片一：RDP 连接体验预设
+                    // 1. 常规偏好置顶（语言、托盘、开机自启，最常调节无需滚屏）
+                    ui_tray_autostart_card(app, ctx, ui, card_inner_w);
+
+                    // 2. RDP 连接体验预设（默认紧凑摘要，点「展开配置」按需展开四分页细调）
+                    ui.add_space(12.0);
                     if ui_rdp_presets_card(app, ui, card_inner_w, &mut draft) {
                         app.push_log(
                             LogLevel::Info,
@@ -577,16 +581,19 @@ pub fn ui_global_settings_workspace(
                         );
                     }
 
-                    ui.add_space(12.0);
-                    ui_tray_autostart_card(app, ctx, ui, card_inner_w);
-
+                    // 3. 自动签名免弹窗
                     ui.add_space(12.0);
                     ui_rdp_signing_card(app, ctx, ui, card_inner_w);
 
+                    // 4. VMware 工具路径
                     ui.add_space(12.0);
                     if ui_vmrun_path_card(app, ui, card_inner_w, &mut draft) {
                         redetect_req = true;
                     }
+
+                    // 5. 极简关于 & GitHub 底栏
+                    ui.add_space(12.0);
+                    ui_about_card(app, ctx, ui, card_inner_w);
                 });
         });
 
@@ -1050,6 +1057,125 @@ fn ui_vmrun_path_card(
     );
 
     redetect_req
+}
+
+const GITHUB_REPO_URL: &str = "https://github.com/xxblog/vmware-remoteapp";
+const GITHUB_RELEASES_URL: &str = "https://github.com/xxblog/vmware-remoteapp/releases";
+
+fn ui_about_card(
+    app: &mut VmraCompanionApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    card_inner_w: f32,
+) {
+    let brand_tex = app.brand_icon_texture_id(ctx);
+    let mut open_url: Option<&'static str> = None;
+    let mut open_data_dir = false;
+
+    card_frame(
+        ui,
+        card_inner_w,
+        egui::Margin::symmetric(16.0, 13.0),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.image(egui::load::SizedTexture::new(brand_tex, [32.0, 32.0]));
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.label(
+                            egui::RichText::new("VMware RemoteApp Studio")
+                                .size(13.5)
+                                .strong()
+                                .color(CmdPalette::TEXT_1),
+                        );
+                        meta_badge(
+                            ui,
+                            concat!("v", env!("CARGO_PKG_VERSION")),
+                            CmdPalette::TEXT_2,
+                            CmdPalette::CANVAS,
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "MIT 开源协议 · 单文件零代理 VMware RemoteApp 工具",
+                            "MIT License · Zero-agent VMware RemoteApp studio",
+                        ))
+                        .size(11.5)
+                        .color(CmdPalette::TEXT_3),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if text_link_btn(
+                        ui,
+                        tr("GitHub ↗", "GitHub ↗"),
+                        CmdPalette::ACCENT_HOVER,
+                        12.0,
+                    )
+                    .on_hover_text(GITHUB_REPO_URL)
+                    .clicked()
+                    {
+                        open_url = Some(GITHUB_REPO_URL);
+                    }
+                    if text_link_btn(
+                        ui,
+                        tr("检查更新", "Releases"),
+                        CmdPalette::TEXT_2,
+                        12.0,
+                    )
+                    .on_hover_text(GITHUB_RELEASES_URL)
+                    .clicked()
+                    {
+                        open_url = Some(GITHUB_RELEASES_URL);
+                    }
+                    if text_link_btn(
+                        ui,
+                        tr("数据目录", "Data Folder"),
+                        CmdPalette::TEXT_2,
+                        12.0,
+                    )
+                    .on_hover_text(tr(
+                        "在资源管理器中打开配置与图标存储目录",
+                        "Open local configuration and icon storage folder",
+                    ))
+                    .clicked()
+                    {
+                        open_data_dir = true;
+                    }
+                });
+            });
+        },
+    );
+
+    if let Some(url) = open_url {
+        if let Err(e) = win_api::open_external_url(url) {
+            app.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Failed to open browser: {}", e)
+                } else {
+                    format!("无法打开浏览器链接：{}", e)
+                },
+            );
+        }
+    }
+    if open_data_dir {
+        let dir = crate::store::data_root_dir();
+        if let Err(e) = win_api::open_folder_in_explorer(&dir) {
+            app.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Failed to open data folder: {}", e)
+                } else {
+                    format!("无法打开数据目录：{}", e)
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
-use crate::model::RdpPreset;
+use crate::model::{HealthItem, RdpPreset};
 use crate::win_api;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 用户持久化语言偏好（默认跟随 Windows 系统语言）
@@ -148,6 +149,171 @@ pub fn preset_display_summary(preset: &RdpPreset) -> &str {
     }
 }
 
+/// 内置扫描补充的 Windows 系统工具中英双语映射表（顺序与 `vmware_bridge.rs` 中 `$builtinTools` 一致）
+const BUILTIN_WINDOWS_TOOLS: &[(&str, &str)] = &[
+    ("文件资源管理器 (此电脑)", "File Explorer (This PC)"),
+    ("任务管理器", "Task Manager"),
+    ("记事本", "Notepad"),
+    ("画图", "Paint"),
+    ("计算器", "Calculator"),
+    ("截图工具", "Snipping Tool"),
+    ("命令提示符 (CMD)", "Command Prompt (CMD)"),
+    ("控制面板", "Control Panel"),
+    ("注册表编辑器", "Registry Editor"),
+    ("远程桌面连接", "Remote Desktop Connection"),
+    ("写字板", "WordPad"),
+    ("服务管理器", "Services"),
+    ("设备管理器", "Device Manager"),
+    ("磁盘管理", "Disk Management"),
+    ("计算机管理", "Computer Management"),
+    ("事件查看器", "Event Viewer"),
+    ("系统配置 (msconfig)", "System Configuration (msconfig)"),
+    ("资源监视器", "Resource Monitor"),
+];
+
+/// 按指定语言返回内置系统工具展示名（非内置工具原样返回，不影响第三方软件名）
+pub fn builtin_tool_display_name_for<'a>(raw_name: &'a str, en: bool) -> &'a str {
+    for &(zh, en_name) in BUILTIN_WINDOWS_TOOLS {
+        if raw_name == zh || raw_name == en_name {
+            return if en { en_name } else { zh };
+        }
+    }
+    raw_name
+}
+
+/// 按当前界面语言返回内置系统工具展示名（切换语言后无需重新扫描即可即时生效）
+pub fn builtin_tool_display_name(raw_name: &str) -> &str {
+    builtin_tool_display_name_for(raw_name, is_en())
+}
+
+/// 若为内置系统工具，返回其另一种语言的别名（供搜索框支持中英文双语双向检索）
+pub fn builtin_tool_alt_name(raw_name: &str) -> Option<&'static str> {
+    for &(zh, en_name) in BUILTIN_WINDOWS_TOOLS {
+        if raw_name == zh {
+            return Some(en_name);
+        }
+        if raw_name == en_name {
+            return Some(zh);
+        }
+    }
+    None
+}
+
+/// 从中文端口检测详情中提取虚拟机实际监听端口号（供英文展示实时还原）
+fn extract_actual_port_from_detail(detail: &str, fallback: u16) -> u16 {
+    if let Some(pos) = detail.find("端口为 ") {
+        let rest = &detail[pos + "端口为 ".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(p) = digits.parse::<u16>() {
+            return p;
+        }
+    }
+    fallback
+}
+
+/// 按指定语言本地化 7 项环境检测卡片的标题与详情（切换语言后无需重新检测即可实时生效）
+pub fn localize_health_item_for<'a>(
+    item: &'a HealthItem,
+    rdp_port: u16,
+    en: bool,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    if !en {
+        return (Cow::Borrowed(&item.title), Cow::Borrowed(&item.detail));
+    }
+    let ok = item.level == "ok";
+    match item.key.as_str() {
+        "os" => {
+            let title = Cow::Borrowed("Windows Edition Compatibility");
+            let prod = item
+                .detail
+                .split("：")
+                .next()
+                .unwrap_or(&item.detail)
+                .split("（")
+                .next()
+                .unwrap_or(&item.detail)
+                .trim();
+            let detail = if ok {
+                Cow::Owned(format!("{} (RemoteApp supported)", prod))
+            } else {
+                Cow::Owned(format!(
+                    "{}: Home edition does not support RDP server by default (Pro/Enterprise required)",
+                    prod
+                ))
+            };
+            (title, detail)
+        }
+        "uac" => (
+            Cow::Borrowed("Administrator Elevation (UAC)"),
+            Cow::Borrowed(if ok {
+                "Elevated administrator token active; registry and firewall changes are allowed"
+            } else {
+                "Restricted by UAC token filtering; cannot auto-fix or publish apps. Use the built-in Administrator account or enable LocalAccountTokenFilterPolicy=1 in the VM."
+            }),
+        ),
+        "rdp" => (
+            Cow::Borrowed("Remote Desktop (RDP) Enabled"),
+            Cow::Borrowed(if ok {
+                "Remote Desktop is enabled (fDenyTSConnections = 0)"
+            } else {
+                "Remote Desktop is disabled (fDenyTSConnections != 0)"
+            }),
+        ),
+        "port" => {
+            let actual = extract_actual_port_from_detail(&item.detail, rdp_port);
+            let title = Cow::Owned(format!("RDP Listening Port Match ({})", rdp_port));
+            let detail = if ok {
+                Cow::Owned(format!(
+                    "Guest RDP-Tcp listens on port {}, matching host settings",
+                    actual
+                ))
+            } else {
+                Cow::Owned(format!(
+                    "Guest currently listens on port {}, while host is set to {}; click Auto-Fix to sync and restart TermService",
+                    actual, rdp_port
+                ))
+            };
+            (title, detail)
+        }
+        "svc" => (
+            Cow::Borrowed("TermService Status"),
+            Cow::Borrowed(if ok {
+                "Remote Desktop Services (TermService) is running"
+            } else {
+                "TermService is not running and cannot accept remote connections"
+            }),
+        ),
+        "reg" => (
+            Cow::Borrowed("RemoteApp AllowList Registry"),
+            Cow::Borrowed(if ok {
+                r"TSAppAllowList\Applications is initialized and enabled"
+            } else {
+                "Not initialized or allow-list is disabled; click Auto-Fix to configure automatically"
+            }),
+        ),
+        "fw" => (
+            Cow::Owned(format!("Firewall Inbound TCP {} Rule", rdp_port)),
+            Cow::Owned(if ok {
+                format!("Active inbound allow rule detected for TCP port {}", rdp_port)
+            } else {
+                format!(
+                    "No active inbound allow rule found for TCP port {}; click Auto-Fix to add one",
+                    rdp_port
+                )
+            }),
+        ),
+        _ => (Cow::Borrowed(&item.title), Cow::Borrowed(&item.detail)),
+    }
+}
+
+/// 按当前界面语言本地化 7 项环境检测卡片
+pub fn localize_health_item<'a>(
+    item: &'a HealthItem,
+    rdp_port: u16,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    localize_health_item_for(item, rdp_port, is_en())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +332,39 @@ mod tests {
         // 不修改进程全局 ACTIVE_LANG，避免与并发执行的其它单测竞争
         let text = tr("设置", "Settings");
         assert!(text == "设置" || text == "Settings");
+    }
+
+    #[test]
+    fn test_builtin_tool_and_health_localization() {
+        assert_eq!(
+            builtin_tool_display_name_for("文件资源管理器 (此电脑)", true),
+            "File Explorer (This PC)"
+        );
+        assert_eq!(builtin_tool_display_name_for("记事本", true), "Notepad");
+        assert_eq!(builtin_tool_display_name_for("Notepad", false), "记事本");
+        assert_eq!(builtin_tool_display_name_for("QQ", true), "QQ");
+        assert_eq!(builtin_tool_alt_name("任务管理器"), Some("Task Manager"));
+        assert_eq!(builtin_tool_alt_name("Calculator"), Some("计算器"));
+        assert_eq!(builtin_tool_alt_name("WeChat"), None);
+
+        let os_item = HealthItem {
+            key: "os".into(),
+            title: "Windows 版本兼容性".into(),
+            level: "ok".into(),
+            detail: "Windows 11 Pro (Build 22631)（支持 RemoteApp）".into(),
+        };
+        let (os_t, os_d) = localize_health_item_for(&os_item, 3389, true);
+        assert_eq!(os_t, "Windows Edition Compatibility");
+        assert_eq!(os_d, "Windows 11 Pro (Build 22631) (RemoteApp supported)");
+
+        let port_item = HealthItem {
+            key: "port".into(),
+            title: "RDP 监听端口一致性 (3390)".into(),
+            level: "fail".into(),
+            detail: "虚拟机当前监听端口为 3389，但宿主机设置为 3390；点击一键修复可自动同步并重启服务".into(),
+        };
+        let (pt, pd) = localize_health_item_for(&port_item, 3390, true);
+        assert_eq!(pt, "RDP Listening Port Match (3390)");
+        assert!(pd.contains("3389") && pd.contains("3390"));
     }
 }

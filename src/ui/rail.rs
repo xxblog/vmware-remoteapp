@@ -5,7 +5,7 @@ use crate::i18n::{self, tr};
 use crate::model::{effective_vm_badge_rgb, effective_vm_badge_text, VmRecord, VmRunState};
 use crate::ui::theme::{
     apply_flat_menu_style, cmd_menu_item, draw_hairline_divider, draw_icon, draw_vm_badge_square,
-    state_colors, CmdIcon, CmdPalette,
+    render_full_desktop_menu_items, state_colors, CmdIcon, CmdPalette, FullDesktopChoice,
 };
 use crate::vmware_bridge::VmPowerAction;
 use eframe::egui;
@@ -18,7 +18,8 @@ enum RailAction {
     ToggleRail,
     Power(String, VmPowerAction),
     PowerOffHard(String),
-    LaunchDesktop(String),
+    LaunchDesktopRdp(String),
+    LaunchDesktopVmware(String),
     EditBadge(String),
     RemoveVm(String, String),
 }
@@ -309,7 +310,13 @@ fn ui_rail_vm_list(
         });
 }
 
-const RAIL_CTX_MENU_WIDTH: f32 = 160.0;
+fn rail_ctx_menu_width() -> f32 {
+    if i18n::is_en() {
+        204.0
+    } else {
+        172.0
+    }
+}
 
 fn ui_rail_vm_context_menu(
     resp: &egui::Response,
@@ -320,10 +327,11 @@ fn ui_rail_vm_context_menu(
     let suspended = row.state == VmRunState::Suspended;
     let missing = row.state == VmRunState::Missing;
     resp.context_menu(|ui| {
+        let menu_w = rail_ctx_menu_width();
         apply_flat_menu_style(ui);
-        ui.set_width(RAIL_CTX_MENU_WIDTH);
-        ui.set_min_width(RAIL_CTX_MENU_WIDTH);
-        ui.set_max_width(RAIL_CTX_MENU_WIDTH);
+        ui.set_width(menu_w);
+        ui.set_min_width(menu_w);
+        ui.set_max_width(menu_w);
         ui.spacing_mut().item_spacing.y = 2.0;
         if !running {
             let can_start = !row.vm_busy && !missing;
@@ -341,9 +349,7 @@ fn ui_rail_vm_context_menu(
                 (CmdIcon::Play, headless_lbl, VmPowerAction::StartHeadless),
                 (CmdIcon::WindowPlay, gui_lbl, VmPowerAction::StartGui),
             ] {
-                if cmd_menu_item(ui, RAIL_CTX_MENU_WIDTH, Some(icon), label, false, can_start)
-                    .clicked()
-                {
+                if cmd_menu_item(ui, menu_w, Some(icon), label, false, can_start).clicked() {
                     *action = Some(RailAction::Power(row.id.clone(), act));
                     ui.close_menu();
                 }
@@ -354,16 +360,14 @@ fn ui_rail_vm_context_menu(
                 (CmdIcon::Stop, tr("关机", "Shut Down"), VmPowerAction::ShutdownSoft),
                 (CmdIcon::Restart, tr("重启", "Restart"), VmPowerAction::Restart),
             ] {
-                if cmd_menu_item(ui, RAIL_CTX_MENU_WIDTH, Some(icon), label, false, !row.vm_busy)
-                    .clicked()
-                {
+                if cmd_menu_item(ui, menu_w, Some(icon), label, false, !row.vm_busy).clicked() {
                     *action = Some(RailAction::Power(row.id.clone(), act));
                     ui.close_menu();
                 }
             }
             if cmd_menu_item(
                 ui,
-                RAIL_CTX_MENU_WIDTH,
+                menu_w,
                 Some(CmdIcon::ForceOff),
                 tr("强制断电", "Force Off"),
                 true,
@@ -376,22 +380,18 @@ fn ui_rail_vm_context_menu(
             }
         }
         ui.separator();
-        if cmd_menu_item(
-            ui,
-            RAIL_CTX_MENU_WIDTH,
-            Some(CmdIcon::Desktop),
-            tr("打开完整桌面", "Open Full Desktop"),
-            false,
-            !row.vm_busy && !missing,
-        )
-        .clicked()
-        {
-            *action = Some(RailAction::LaunchDesktop(row.id.clone()));
+        let can_open_desktop = !row.vm_busy && !missing;
+        if let Some(choice) = render_full_desktop_menu_items(ui, menu_w, can_open_desktop) {
+            *action = Some(match choice {
+                FullDesktopChoice::Rdp => RailAction::LaunchDesktopRdp(row.id.clone()),
+                FullDesktopChoice::VmwareWindow => RailAction::LaunchDesktopVmware(row.id.clone()),
+            });
             ui.close_menu();
         }
+        ui.separator();
         if cmd_menu_item(
             ui,
-            RAIL_CTX_MENU_WIDTH,
+            menu_w,
             Some(CmdIcon::Edit),
             tr("编辑名称与图标", "Edit Name & Icon"),
             false,
@@ -405,7 +405,7 @@ fn ui_rail_vm_context_menu(
         ui.separator();
         if cmd_menu_item(
             ui,
-            RAIL_CTX_MENU_WIDTH,
+            menu_w,
             Some(CmdIcon::Trash),
             tr("从库中移除", "Remove from Library"),
             true,
@@ -574,9 +574,14 @@ fn apply_rail_action(app: &mut VmraCompanionApp, ctx: &egui::Context, action: Ra
                 app.confirm_dialog = Some(ConfirmAction::PowerOffHard { vm });
             }
         }
-        RailAction::LaunchDesktop(id) => {
+        RailAction::LaunchDesktopRdp(id) => {
             if let Some(vm) = find_vm(app, &id) {
                 app.launch_full_desktop_for_vm(vm, ctx.clone());
+            }
+        }
+        RailAction::LaunchDesktopVmware(id) => {
+            if let Some(vm) = find_vm(app, &id) {
+                app.open_vm_in_vmware_window(vm, ctx.clone());
             }
         }
         RailAction::EditBadge(id) => app.open_edit_vm_badge(&id),

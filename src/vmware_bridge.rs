@@ -226,6 +226,115 @@ pub fn locate_vmrun_with_type(custom_path: &str) -> Option<(String, &'static str
     None
 }
 
+/// 自动定位本机 VMware Workstation (`vmware.exe`) 或 Player (`vmplayer.exe`) 图形客户端
+/// 返回 `(exe_path, is_workstation)`
+pub fn locate_vmware_gui_exe(custom_vmrun: &str) -> Option<(PathBuf, bool)> {
+    // 1. 优先从已定位的 vmrun.exe 同目录查找，确保与用户配置的 VMware 安装一致
+    if let Some((vmrun, _)) = locate_vmrun_with_type(custom_vmrun) {
+        if let Some(dir) = Path::new(&vmrun).parent() {
+            let ws = dir.join("vmware.exe");
+            if ws.is_file() {
+                return Some((ws, true));
+            }
+            let pl = dir.join("vmplayer.exe");
+            if pl.is_file() {
+                return Some((pl, false));
+            }
+        }
+    }
+
+    // 2. 查注册表安装目录
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    const REG_CANDIDATES: &[(&str, bool)] = &[
+        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation", true),
+        (r"SOFTWARE\VMware, Inc.\VMware Workstation", true),
+        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Player", false),
+        (r"SOFTWARE\VMware, Inc.\VMware Player", false),
+    ];
+    for &(reg, is_ws) in REG_CANDIDATES {
+        if let Ok(key) = hklm.open_subkey_with_flags(reg, KEY_READ) {
+            if let Ok(dir) = key.get_value::<String, _>("InstallPath") {
+                let exe_name = if is_ws { "vmware.exe" } else { "vmplayer.exe" };
+                let cand = Path::new(&dir).join(exe_name);
+                if cand.is_file() {
+                    return Some((cand, is_ws));
+                }
+            }
+        }
+    }
+
+    // 3. 兜底常见安装路径
+    const DEFAULT_GUI: &[(&str, bool)] = &[
+        (r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe", true),
+        (r"C:\Program Files\VMware\VMware Workstation\vmware.exe", true),
+        (r"C:\Program Files (x86)\VMware\VMware Player\vmplayer.exe", false),
+        (r"C:\Program Files\VMware\VMware Player\vmplayer.exe", false),
+    ];
+    for &(p, is_ws) in DEFAULT_GUI {
+        let cand = PathBuf::from(p);
+        if cand.is_file() {
+            return Some((cand, is_ws));
+        }
+    }
+    None
+}
+
+/// 构造启动 VMware 图形窗口的命令行参数：
+/// - Workstation 对未运行/挂起虚拟机传 `-x` 自动开机并打开控制台；
+/// - 运行中虚拟机直接传 `.vmx` 前置附着控制台（不断开、不重启）；
+/// - Player 直接传 `.vmx` 即可。
+fn build_vmware_gui_args(vmx_path: &str, is_workstation: bool, is_running: bool) -> Vec<String> {
+    if is_workstation && !is_running {
+        vec!["-x".to_string(), vmx_path.to_string()]
+    } else {
+        vec![vmx_path.to_string()]
+    }
+}
+
+/// 通过本机 VMware Workstation / Player 图形窗口打开虚拟机完整桌面
+pub fn open_vm_in_vmware_gui(
+    custom_vmrun: &str,
+    vmx_path: &str,
+    is_running: bool,
+) -> Result<String, String> {
+    if !Path::new(vmx_path).exists() {
+        return Err(tr(
+            "找不到该虚拟机的 .vmx 配置文件，请检查路径是否被移动或删除",
+            "VM .vmx file not found. Please check whether it was moved or deleted.",
+        )
+        .to_string());
+    }
+    let (gui_exe, is_ws) = locate_vmware_gui_exe(custom_vmrun).ok_or_else(|| {
+        tr(
+            "未找到 VMware Workstation (vmware.exe) 或 Player (vmplayer.exe)，请检查安装路径",
+            "Could not find VMware Workstation (vmware.exe) or Player (vmplayer.exe).",
+        )
+        .to_string()
+    })?;
+    let args = build_vmware_gui_args(vmx_path, is_ws, is_running);
+    Command::new(&gui_exe).args(&args).spawn().map_err(|e| {
+        if i18n::is_en() {
+            format!("Failed to launch {}: {}", gui_exe.display(), e)
+        } else {
+            format!("无法启动 {}：{}", gui_exe.display(), e)
+        }
+    })?;
+
+    Ok(if is_running {
+        tr(
+            "已在 VMware 控制台中打开该虚拟机",
+            "Opened VM in VMware Console",
+        )
+        .to_string()
+    } else {
+        tr(
+            "已通过 VMware 控制台启动并打开该虚拟机",
+            "Starting and opening VM in VMware Console",
+        )
+        .to_string()
+    })
+}
+
 fn vmrun_base_cmd(vmrun: &str, drv: &str) -> Command {
     let mut cmd = Command::new(vmrun);
     cmd.args(["-T", drv]).creation_flags(win_api::CREATE_NO_WINDOW);
@@ -536,8 +645,12 @@ Write-VmraOut @{{ok=$true;error=''}}"#,
         )
     })?;
     if !resp.ok {
-        return Err(if resp.error.is_empty() {
-            tr("一键修复未获权限执行", "Auto-fix did not run with sufficient privileges").into()
+        return Err(if resp.error.is_empty() || resp.error.contains("UAC") {
+            tr(
+                "当前直通账号无管理员提权权限（受 UAC 限制）。请改用内置 Administrator，或在虚拟机中以管理员运行：reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f",
+                "Current guest account lacks administrator elevation (UAC token filtering). Use the built-in Administrator account, or run as admin inside the VM: reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f",
+            )
+            .into()
         } else {
             resp.error
         });
@@ -1579,6 +1692,19 @@ mod tests {
         assert_eq!(
             classify_vmrun_driver(r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe"),
             "ws"
+        );
+
+        assert_eq!(
+            build_vmware_gui_args(r"D:\vm\win10.vmx", true, false),
+            vec!["-x".to_string(), r"D:\vm\win10.vmx".to_string()]
+        );
+        assert_eq!(
+            build_vmware_gui_args(r"D:\vm\win10.vmx", true, true),
+            vec![r"D:\vm\win10.vmx".to_string()]
+        );
+        assert_eq!(
+            build_vmware_gui_args(r"D:\vm\win10.vmx", false, false),
+            vec![r"D:\vm\win10.vmx".to_string()]
         );
     }
 

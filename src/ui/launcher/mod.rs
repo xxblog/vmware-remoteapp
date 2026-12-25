@@ -12,8 +12,9 @@ use crate::i18n::{self, tr};
 use crate::model::{PublishedApp, VmRunState};
 use crate::ui::theme::{
     batch_action_bar, danger_btn, draw_hairline_divider, draw_icon, filter_pill, ghost_icon_btn,
-    icon_badge_box, meta_badge, multi_select_toggle_btn, primary_btn, secondary_btn, state_colors,
-    status_pill, underline_tab, view_mode_toggle, workspace_header, CmdIcon, CmdPalette,
+    icon_badge_box, meta_badge, multi_select_toggle_btn, primary_btn, secondary_btn,
+    show_full_desktop_mode_popup, state_colors, status_pill, underline_tab, view_mode_toggle,
+    workspace_header, CmdIcon, CmdPalette, FullDesktopChoice,
 };
 use eframe::egui;
 use std::collections::HashSet;
@@ -412,7 +413,8 @@ fn ui_single_vm_header_bar(
         CopyIp,
         GoSettings,
         ToggleInspector,
-        LaunchDesktop,
+        LaunchDesktopRdp,
+        LaunchDesktopVmware,
         SyncPublished,
         GoApps,
         GoDiscover,
@@ -514,20 +516,32 @@ fn ui_single_vm_header_bar(
                         *act = Some(HeaderAction::ToggleInspector);
                     }
                 }
-                if secondary_btn(
+                let can_open_desktop = !vm_ctx.vm_busy && vm_ctx.state != VmRunState::Missing;
+                let desktop_popup_id = ui.id().with(("vm_header_desktop_mode", vm_ctx.vm_id));
+                let desktop_resp = secondary_btn(
                     ui,
                     Some(CmdIcon::Desktop),
-                    tr("完整桌面", "Full Desktop"),
-                    !vm_ctx.vm_busy && vm_ctx.state != VmRunState::Missing,
+                    tr("打开桌面", "Open Desktop"),
+                    can_open_desktop,
                     false,
                 )
                 .on_hover_text(tr(
-                    "打开该虚拟机的完整远程桌面",
-                    "Launch the full remote desktop for this VM",
-                ))
-                .clicked()
-                {
-                    *act = Some(HeaderAction::LaunchDesktop);
+                    "选择打开方式：远程桌面 (RDP) 或 VMware 控制台",
+                    "Choose how to open: Remote Desktop (RDP) or VMware Console",
+                ));
+                if desktop_resp.clicked() && can_open_desktop {
+                    ui.memory_mut(|m| m.toggle_popup(desktop_popup_id));
+                }
+                if let Some(choice) = show_full_desktop_mode_popup(
+                    ui,
+                    desktop_popup_id,
+                    &desktop_resp,
+                    can_open_desktop,
+                ) {
+                    *act = Some(match choice {
+                        FullDesktopChoice::Rdp => HeaderAction::LaunchDesktopRdp,
+                        FullDesktopChoice::VmwareWindow => HeaderAction::LaunchDesktopVmware,
+                    });
                 }
                 if ghost_icon_btn(
                     ui,
@@ -684,9 +698,13 @@ fn ui_single_vm_header_bar(
             }
             HeaderAction::GoSettings => app.set_subview(vm_ctx.vm_id, VmSubView::Settings),
             HeaderAction::ToggleInspector => app.toggle_inspector(vm_ctx.wide_inspector),
-            HeaderAction::LaunchDesktop => {
+            HeaderAction::LaunchDesktopRdp => {
                 let vm = app.store.vms[vm_ctx.vm_idx].clone();
                 app.launch_full_desktop_for_vm(vm, ctx.clone());
+            }
+            HeaderAction::LaunchDesktopVmware => {
+                let vm = app.store.vms[vm_ctx.vm_idx].clone();
+                app.open_vm_in_vmware_window(vm, ctx.clone());
             }
             HeaderAction::SyncPublished => app.sync_published(ctx.clone()),
             HeaderAction::GoApps => app.set_subview(vm_ctx.vm_id, VmSubView::Apps),

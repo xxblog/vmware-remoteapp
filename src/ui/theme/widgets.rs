@@ -197,6 +197,114 @@ pub fn cmd_menu_item(
     resp
 }
 
+/// 完整桌面打开方式选择（VMware 窗口 / RDP 远程桌面）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullDesktopChoice {
+    Rdp,
+    VmwareWindow,
+}
+
+/// 绘制右键菜单内的双选项桌面项（带专属前缀图标，与上下菜单项垂直对齐）
+pub fn render_full_desktop_menu_items(
+    ui: &mut egui::Ui,
+    width: f32,
+    enabled: bool,
+) -> Option<FullDesktopChoice> {
+    let mut choice = None;
+    if cmd_menu_item(
+        ui,
+        width,
+        Some(CmdIcon::VmwareConsole),
+        tr("打开桌面（VMware）", "Open Desktop (VMware)"),
+        false,
+        enabled,
+    )
+    .clicked()
+    {
+        choice = Some(FullDesktopChoice::VmwareWindow);
+    }
+    if cmd_menu_item(
+        ui,
+        width,
+        Some(CmdIcon::RdpRemote),
+        tr("打开桌面（RDP）", "Open Desktop (RDP)"),
+        false,
+        enabled,
+    )
+    .clicked()
+    {
+        choice = Some(FullDesktopChoice::Rdp);
+    }
+    choice
+}
+
+/// 在「打开桌面」按钮下方弹出极简双项浮层（居中显示 VMware / RDP，外框宽度与按钮自然齐平）
+pub fn show_full_desktop_mode_popup(
+    ui: &egui::Ui,
+    popup_id: egui::Id,
+    anchor_resp: &egui::Response,
+    enabled: bool,
+) -> Option<FullDesktopChoice> {
+    let menu_w = (anchor_resp.rect.width() - 14.0).max(76.0);
+    let mut chosen = None;
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        anchor_resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            apply_flat_menu_style(ui);
+            ui.set_width(menu_w);
+            ui.set_min_width(menu_w);
+            for (label, choice) in [
+                ("VMware", FullDesktopChoice::VmwareWindow),
+                ("RDP", FullDesktopChoice::Rdp),
+            ] {
+                let sense = if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(menu_w, 26.0), sense);
+                let resp = if enabled {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    resp
+                };
+                let hovered = enabled && resp.hovered();
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, Rounding::same(5.0), CmdPalette::SURFACE_HOVER);
+                }
+                let text_col = if !enabled {
+                    CmdPalette::TEXT_3
+                } else if hovered {
+                    Color32::WHITE
+                } else {
+                    CmdPalette::TEXT_1
+                };
+                let g = ui.painter().layout_no_wrap(
+                    label.to_string(),
+                    egui::FontId::proportional(12.0),
+                    text_col,
+                );
+                draw_galley_left_centered(
+                    ui.painter(),
+                    rect.min.x + 10.0,
+                    rect.center().y,
+                    g,
+                    text_col,
+                );
+                if resp.clicked() {
+                    chosen = Some(choice);
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        },
+    );
+    chosen
+}
+
 /// 批量多选操作栏回调结果
 #[derive(Default)]
 pub struct BatchBarResult {

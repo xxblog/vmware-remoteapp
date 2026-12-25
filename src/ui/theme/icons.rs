@@ -16,6 +16,8 @@ pub enum CmdIcon {
     Plus,
     Health,
     Desktop,
+    RdpRemote,
+    VmwareConsole,
     Settings,
     RailToggle,
     Inspector,
@@ -192,6 +194,38 @@ pub fn draw_icon(p: &egui::Painter, c: Pos2, size: f32, icon: CmdIcon, color: Co
             p.rect_stroke(mon, 1.8 * u, s);
             p.line_segment([Pos2::new(c.x, mon.max.y), pt(c, u, 0.0, 5.2)], s);
             draw_segments(p, c, u, s, &[(-3.4, 5.2, 3.4, 5.2)]);
+        }
+        CmdIcon::RdpRemote => {
+            // 远程投屏 / RDP 连接（屏幕框 + 左下信号波，与纯显示器图标区分）
+            let frame = vec![
+                pt(c, u, -5.6, -1.6),
+                pt(c, u, -5.6, -4.6),
+                pt(c, u, 5.6, -4.6),
+                pt(c, u, 5.6, 4.6),
+                pt(c, u, 1.0, 4.6),
+            ];
+            p.add(egui::Shape::line(frame, s));
+            let origin = pt(c, u, -5.4, 4.6);
+            p.circle_filled(origin, 1.15 * u, color);
+            for rad in [3.1_f32, 5.5] {
+                let segs = 7usize;
+                let mut arc = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let a = -std::f32::consts::FRAC_PI_2 * (i as f32 / segs as f32);
+                    arc.push(Pos2::new(
+                        origin.x + rad * u * a.cos(),
+                        origin.y + rad * u * a.sin(),
+                    ));
+                }
+                p.add(egui::Shape::line(arc, Stroke::new((sw * 0.92).max(1.05), color)));
+            }
+        }
+        CmdIcon::VmwareConsole => {
+            // VMware 互锁双圆角方框（与「窗口开机」完全区分）
+            let b1 = Rect::from_center_size(pt(c, u, -1.9, -1.9), Vec2::splat(7.4 * u));
+            let b2 = Rect::from_center_size(pt(c, u, 1.9, 1.9), Vec2::splat(7.4 * u));
+            p.rect_stroke(b1, 1.7 * u, s);
+            p.rect_stroke(b2, 1.7 * u, s);
         }
         CmdIcon::Settings => {
             p.circle_stroke(c, 4.2 * u, s);

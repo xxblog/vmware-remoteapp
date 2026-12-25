@@ -26,6 +26,7 @@ pub(crate) mod ffi {
     pub(crate) const WM_RBUTTONUP: u32 = 0x0205;
     pub(crate) const WM_APP: u32 = 0x8000;
     pub(crate) const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
+    pub(crate) const WM_TRAY_FORCE_EXIT: u32 = WM_APP + 4;
 
     pub(crate) const WS_POPUP: u32 = 0x8000_0000;
     pub(crate) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -332,6 +333,14 @@ extern "system" {
         ppsz_path: *mut *mut u16,
     ) -> i32;
     fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    fn ShellExecuteW(
+        hwnd: isize,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_cmd: i32,
+    ) -> isize;
 }
 
 #[link(name = "ole32")]
@@ -1164,6 +1173,30 @@ pub fn show_and_focus_hwnd(hwnd: isize) {
     }
 }
 
+/// 检测到已有旧版主程序在运行（可能隐藏在系统托盘中）时，请求其优雅退出以由新版接管：
+/// 1. 优先向托盘宿主窗口投递 `WM_TRAY_FORCE_EXIT`（即使主窗隐身在托盘也能安全落盘并退出）；
+/// 2. 同步向主窗口投递 `WM_CLOSE`（兼容未开启托盘的运行态）。
+pub fn request_existing_instance_exit(main_title: &str, tray_class_name: &str) -> bool {
+    let mut signaled = false;
+    let tray_class_w = to_wide_null(OsStr::new(tray_class_name));
+    unsafe {
+        let tray_hwnd = FindWindowW(tray_class_w.as_ptr(), ptr::null());
+        if !tray_hwnd.is_null() {
+            post_message_raw(tray_hwnd, ffi::WM_TRAY_FORCE_EXIT, 0, 0);
+            signaled = true;
+        }
+    }
+    let title_w = to_wide_null(OsStr::new(main_title));
+    unsafe {
+        let main_hwnd = FindWindowW(ptr::null(), title_w.as_ptr());
+        if !main_hwnd.is_null() {
+            post_message_raw(main_hwnd, WM_CLOSE, 0, 0);
+            signaled = true;
+        }
+    }
+    signaled
+}
+
 /// 向指定窗口投递原生 WM_CLOSE（即使窗口隐藏在系统托盘中也能准确唤醒主事件循环执行退出）
 pub fn post_close_hwnd(hwnd: isize) {
     if hwnd != 0 {
@@ -1214,9 +1247,9 @@ fn read_windows_autostart_for_value(value_name: &str) -> Option<String> {
     run_key.get_value::<String, _>(value_name).ok()
 }
 
-/// 同步本程序的开机自启持久化状态到 Windows 当前用户启动项
+/// 同步本程序的开机自启持久化状态到 Windows 当前用户启动项（统一指向固定稳定副本，移动/删除原文件不失效）
 pub fn sync_windows_autostart(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{}", e))?;
+    let exe = crate::store::effective_stable_exe_path()?;
     sync_windows_autostart_for_value(AUTOSTART_REG_VALUE_NAME, enabled, &exe)
 }
 
@@ -1334,6 +1367,50 @@ pub fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法打开资源管理器：{}", e))
 }
 
+/// 校验外部链接仅允许 http/https 协议，防止意外执行本地程序或非安全协议
+fn is_safe_http_url(url: &str) -> bool {
+    let u = url.trim();
+    (u.starts_with("https://") || u.starts_with("http://"))
+        && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// 通过 Win32 ShellExecuteW 使用系统默认浏览器打开外部 HTTP/HTTPS 网页链接
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !is_safe_http_url(url) {
+        return Err("Invalid URL scheme".into());
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let verb = to_wide_null(OsStr::new("open"));
+    let target = to_wide_null(OsStr::new(url.trim()));
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {})", ret))
+    }
+}
+
+/// 在资源管理器中打开指定文件夹（不存在时自动创建）
+pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open Explorer: {}", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1347,6 +1424,12 @@ mod tests {
 
         let dec = unprotect_secret(&enc).expect("DPAPI 解密应成功");
         assert_eq!(dec, secret);
+
+        assert!(is_safe_http_url("https://github.com/xxblog/vmware-remoteapp"));
+        assert!(is_safe_http_url("http://example.com"));
+        assert!(!is_safe_http_url("file:///C:/Windows/notepad.exe"));
+        assert!(!is_safe_http_url("calc.exe"));
+        assert!(!is_safe_http_url("https://github.com/xx blog"));
 
         // 空串保持空
         assert_eq!(protect_secret("").unwrap(), "");

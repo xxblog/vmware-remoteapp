@@ -17,9 +17,10 @@ pub use widgets::{
     cmd_dropdown, cmd_dropdown_ex, cmd_menu_item, cmd_switch, danger_btn, danger_btn_width,
     draw_galley_centered, draw_galley_left_centered, draw_hairline_divider, draw_shimmer_bar,
     favorite_star_btn, filter_pill, ghost_icon_btn, icon_badge_box, kbd_cap, meta_badge,
-    multi_select_toggle_btn, primary_btn, secondary_btn, secondary_btn_width, segmented_control,
-    small_chip_toggle, status_pill, text_link_btn, text_link_btn_strong, underline_tab,
-    view_mode_toggle, workspace_header, DropdownOption,
+    multi_select_toggle_btn, primary_btn, render_full_desktop_menu_items, secondary_btn,
+    secondary_btn_width, segmented_control, show_full_desktop_mode_popup, small_chip_toggle,
+    status_pill, text_link_btn, text_link_btn_strong, underline_tab, view_mode_toggle,
+    workspace_header, DropdownOption, FullDesktopChoice,
 };
 
 use crate::win_api::{map_readonly_static, StartupWindowCloak};

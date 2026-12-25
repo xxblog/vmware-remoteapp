@@ -1,6 +1,6 @@
 [package]
 name = "vmware-remoteapp"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Single-host, zero-guest-agent VMware RemoteApp studio and launcher for Windows (Win7–Win11 / Server)"
 license = "MIT"

@@ -735,8 +735,7 @@ pub fn create_desktop_shortcuts(
         return Ok(Vec::new());
     }
     let desktop = win_api::get_desktop_dir()?;
-    let exe_path =
-        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
+    let exe_path = crate::store::effective_stable_exe_path()?;
     let exe_str = exe_path.to_string_lossy().to_string();
 
     let pairs: Vec<(&PublishedApp, Option<PathBuf>)> = apps
@@ -756,6 +755,79 @@ pub fn create_desktop_shortcuts(
         ));
     }
     Ok(created)
+}
+
+fn build_migrate_shortcuts_ps_script(desktop: &Path, stable_exe: &Path) -> String {
+    let esc_desktop = ps_single_quote_escape(&desktop.to_string_lossy());
+    let esc_exe = ps_single_quote_escape(&stable_exe.to_string_lossy());
+    let esc_dir = ps_single_quote_escape(
+        &stable_exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    );
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$ws = New-Object -ComObject WScript.Shell
+$target = '{exe}'
+$workDir = '{dir}'
+$updated = 0
+Get-ChildItem -LiteralPath '{desktop}' -Filter '*.lnk' -File | ForEach-Object {{
+    $s = $ws.CreateShortcut($_.FullName)
+    $args = "$($s.Arguments)".Trim()
+    $desc = "$($s.Description)"
+    $oldTarget = "$($s.TargetPath)".Trim()
+    $isVmra = ($args -match '^--(launch|desktop)\s+') -and ($desc -like 'VMware RemoteApp:*' -or ([System.IO.Path]::GetFileName($oldTarget) -ieq 'vmware-remoteapp.exe'))
+    if ($isVmra -and -not ($oldTarget -ieq $target)) {{
+        $s.TargetPath = $target
+        if ($workDir) {{ $s.WorkingDirectory = $workDir }}
+        $s.Save()
+        $updated++
+    }}
+}}
+Write-Output $updated
+"#,
+        desktop = esc_desktop,
+        exe = esc_exe,
+        dir = esc_dir,
+    )
+}
+
+/// 静默将桌面上由本程序早期创建的旧位置 `.lnk` 快捷方式原地迁移指向固定副本 `bin\vmware-remoteapp.exe`
+/// - 仅更新目标路径发生变化的本程序快捷方式，绝不触碰用户其他桌面图标；
+/// - 若桌面无 `.lnk` 或固定副本尚未就绪则零进程开销直接返回 `Ok(0)`。
+pub fn migrate_desktop_shortcuts_to_stable_exe() -> Result<usize, String> {
+    let stable_exe = crate::store::stable_launcher_exe_path();
+    if !stable_exe.is_file() {
+        return Ok(0);
+    }
+    let desktop = win_api::get_desktop_dir()?;
+    let has_lnk = fs::read_dir(&desktop)
+        .ok()
+        .map(|it| {
+            it.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".lnk")
+            })
+        })
+        .unwrap_or(false);
+    if !has_lnk {
+        return Ok(0);
+    }
+
+    let script = build_migrate_shortcuts_ps_script(&desktop, &stable_exe);
+    let (ok, stdout, stderr) = run_temp_ps1("vmra_lnk_mig", &script, Duration::from_secs(20))?;
+    if !ok {
+        return Err(format_cmd_error(&stdout, &stderr));
+    }
+    let count = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -943,5 +1015,13 @@ mod tests {
         assert!(paths[0].to_string_lossy().contains("VS_Code's [Dev's VM].lnk"));
         assert!(script.contains("Dev''s VM"));
         assert!(script.contains("IconLocation = 'C:\\Icons\\code.ico,0'"));
+
+        let mig_script = build_migrate_shortcuts_ps_script(
+            Path::new(r"C:\Users\Demo\Desktop"),
+            Path::new(r"C:\Users\Demo\AppData\Roaming\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe"),
+        );
+        assert!(mig_script.contains("VMware RemoteApp:*"));
+        assert!(mig_script.contains(r"bin\vmware-remoteapp.exe"));
+        assert!(mig_script.contains("^--(launch|desktop)"));
     }
 }

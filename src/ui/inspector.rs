@@ -5,7 +5,8 @@ use crate::ui::theme::{
     danger_btn_width, draw_app_icon_or_placeholder, draw_galley_left_centered,
     draw_hairline_divider, draw_icon, draw_shimmer_bar, favorite_star_btn, ghost_icon_btn,
     health_level_style, primary_btn, secondary_btn, secondary_btn_width, short_exe_name,
-    state_colors, status_pill, text_link_btn, CmdIcon, CmdPalette, BOTTOM_STATUS_BAR_HEIGHT,
+    show_full_desktop_mode_popup, state_colors, status_pill, text_link_btn, CmdIcon, CmdPalette,
+    FullDesktopChoice, BOTTOM_STATUS_BAR_HEIGHT,
 };
 use crate::vmware_bridge::VmPowerAction;
 use eframe::egui::{self, Color32};
@@ -29,7 +30,8 @@ enum InspectorAction {
     CopyRdp { vm_idx: usize, app_idx: usize },
     ConfirmDeleteApp { vm_idx: usize, app_idx: usize },
     CopyVmIp { vm_idx: usize },
-    LaunchDesktop { vm_idx: usize },
+    LaunchDesktopRdp { vm_idx: usize },
+    LaunchDesktopVmware { vm_idx: usize },
     Power { vm_idx: usize, action: VmPowerAction },
     ConfirmPowerOffHard { vm_idx: usize },
     OpenOrRunHealth { vm_idx: usize, has_existing: bool },
@@ -311,9 +313,13 @@ fn apply_inspector_action(
             let msg = format!("{}: {}", tr("已复制虚拟机 IP", "Copied VM IP"), ip);
             app.copy_text_with_log(ctx, ip, msg);
         }
-        InspectorAction::LaunchDesktop { vm_idx } => {
+        InspectorAction::LaunchDesktopRdp { vm_idx } => {
             let vm = app.store.vms[vm_idx].clone();
             app.launch_full_desktop_for_vm(vm, ctx.clone());
+        }
+        InspectorAction::LaunchDesktopVmware { vm_idx } => {
+            let vm = app.store.vms[vm_idx].clone();
+            app.open_vm_in_vmware_window(vm, ctx.clone());
         }
         InspectorAction::Power { vm_idx, action } => {
             let vm = app.store.vms[vm_idx].clone();
@@ -716,16 +722,31 @@ fn ui_vm_control_card(
 
             if compact_header {
                 ui.add_space(10.0);
-                if secondary_btn_width(
+                let can_open = !vm_busy && !missing;
+                let popup_id = ui.id().with(("inspector_desktop_mode", &vm.id));
+                let btn_resp = secondary_btn_width(
                     ui,
                     Some(CmdIcon::Desktop),
-                    tr("打开完整桌面", "Open Full Desktop"),
-                    !vm_busy && !missing,
+                    tr("打开桌面", "Open Desktop"),
+                    can_open,
                     card_inner_w,
                 )
-                .clicked()
+                .on_hover_text(tr(
+                    "选择打开方式：远程桌面 (RDP) 或 VMware 控制台",
+                    "Choose how to open: Remote Desktop (RDP) or VMware Console",
+                ));
+                if btn_resp.clicked() && can_open {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+                if let Some(choice) =
+                    show_full_desktop_mode_popup(ui, popup_id, &btn_resp, can_open)
                 {
-                    *action = Some(InspectorAction::LaunchDesktop { vm_idx });
+                    *action = Some(match choice {
+                        FullDesktopChoice::Rdp => InspectorAction::LaunchDesktopRdp { vm_idx },
+                        FullDesktopChoice::VmwareWindow => {
+                            InspectorAction::LaunchDesktopVmware { vm_idx }
+                        }
+                    });
                 }
             }
 

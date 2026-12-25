@@ -6,6 +6,8 @@
 
 **Run any Windows app inside your VMware VMs directly on your host desktop like a native window — no full VM screen, no guest agent to install.**
 
+<sub>A lightweight <b>VMware Unity alternative</b> — think <b>WinApps for Windows hosts</b>.</sub>
+
 [![Latest Release](https://img.shields.io/github/v/release/xxblog/vmware-remoteapp?style=flat-square&color=6E7BF2&label=Release)](https://github.com/xxblog/vmware-remoteapp/releases)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/xxblog/vmware-remoteapp/ci.yml?style=flat-square&label=Build)](https://github.com/xxblog/vmware-remoteapp/actions)
 [![Platform](https://img.shields.io/badge/Host-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/xxblog/vmware-remoteapp/releases)
@@ -148,10 +150,11 @@ All configuration, DPAPI-encrypted credentials, extracted app icons, and tempora
 
 ```text
 %APPDATA%\VMware-RemoteApp-Studio\
-├── store.json              # VMs, presets, language & UI prefs (atomic writes)
+├── bin\vmware-remoteapp.exe  # Stable launcher mirror (keeps shortcuts & autostart valid even if you move/delete the original EXE)
+├── store.json                # VMs, presets, language & UI prefs (atomic writes)
 └── vms\<vm_id>\
-    ├── icons\              # Extracted .png / .ico app icons & custom VM badges
-    └── rdp\                # Dynamically generated UTF-16 LE BOM .rdp files
+    ├── icons\                # Extracted .png / .ico app icons & custom VM badges
+    └── rdp\                  # Dynamically generated UTF-16 LE BOM .rdp files
 ```
 
 </details>

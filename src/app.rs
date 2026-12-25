@@ -515,6 +515,13 @@ enum WorkerMsg {
         res: Result<(), String>,
     },
     VmrunDetected(Option<(String, &'static str)>),
+    VmwareGuiOpened {
+        vm_id: String,
+        vmx_path: String,
+        was_running: bool,
+        res: Result<String, String>,
+    },
+    ShortcutsMigrated(usize),
 }
 
 enum LaunchKind {
@@ -551,6 +558,7 @@ pub struct VmraCompanionApp {
     pub preset_ui: PresetUiState,
     pub vmrun_editing_path: bool,
     pub focus_search_next: bool,
+    brand_icon_tex: Option<egui::TextureHandle>,
 
     pub confirm_dialog: Option<ConfirmAction>,
     pub edit_app_modal: Option<EditAppModal>,
@@ -870,6 +878,7 @@ impl VmraCompanionApp {
             preset_ui: PresetUiState::default(),
             vmrun_editing_path: false,
             focus_search_next: false,
+            brand_icon_tex: None,
             confirm_dialog: None,
             edit_app_modal: None,
             edit_vm_badge_modal: None,
@@ -907,6 +916,19 @@ impl VmraCompanionApp {
         }
         if let Some(warn) = autostart_sync_warn {
             app.push_log(LogLevel::Warn, warn);
+        }
+        // 启动时后台静默迁移桌面上可能指向旧路径的快捷方式到固定副本（零阻塞主线程）
+        {
+            let tx_mig = app.tx.clone();
+            let ctx_mig = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                if let Ok(cnt) = rdp_engine::migrate_desktop_shortcuts_to_stable_exe() {
+                    if cnt > 0 {
+                        let _ = tx_mig.send(WorkerMsg::ShortcutsMigrated(cnt));
+                        ctx_mig.request_repaint();
+                    }
+                }
+            });
         }
         // 仅在静默开机自启时立即挂托盘；正常打开窗口时延后到主窗口完成首帧显形后再创建托盘，
         // 彻底避免托盘宿主窗口/Shell_NotifyIconW 抢在主窗口首帧 ShowWindow 之前干扰前台显窗
@@ -1972,6 +1994,32 @@ impl VmraCompanionApp {
         self.launch_with_wake(vm, LaunchKind::FullDesktop, ctx);
     }
 
+    /// 直接通过本机 VMware Workstation / Player 图形窗口打开虚拟机完整控制台
+    pub fn open_vm_in_vmware_window(&mut self, vm: VmRecord, ctx: egui::Context) {
+        let was_running = self.vm_run_state(&vm).is_running();
+        let custom = self.store.custom_vmrun_path.clone();
+        let vm_id = vm.id.clone();
+        let vmx_path = vm.vmx_path.clone();
+        let vm_name = vm.name.clone();
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Opening '{}' in VMware Console...", vm_name)
+            } else {
+                format!("正在使用 VMware 控制台打开「{}」...", vm_name)
+            },
+        );
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = vmware_bridge::open_vm_in_vmware_gui(&custom, &vmx_path, was_running);
+            let _ = tx.send(WorkerMsg::VmwareGuiOpened {
+                vm_id,
+                vmx_path,
+                was_running,
+                res,
+            });
+        });
+    }
+
     /// 后台创建单个或批量动态唤醒桌面快捷方式（指向 --launch，无需虚拟机先开机）
     pub fn spawn_create_shortcuts(
         &mut self,
@@ -2505,8 +2553,74 @@ impl VmraCompanionApp {
                 WorkerMsg::VmrunDetected(detected) => {
                     self.cached_vmrun_detect = detected;
                 }
+                WorkerMsg::VmwareGuiOpened {
+                    vm_id,
+                    vmx_path,
+                    was_running,
+                    res,
+                } => match res {
+                    Ok(msg) => {
+                        if !was_running {
+                            let key = normalize_vmx_key(&vmx_path);
+                            self.state_map.insert(key, VmRunState::Running);
+                            self.tray_dirty = true;
+                            let custom = self.store.custom_vmrun_path.clone();
+                            let gen = self.jobs.next_boot_ip_gen(&vm_id);
+                            let id_c = vm_id.clone();
+                            let vmx_c = vmx_path.clone();
+                            self.spawn_worker(ctx.clone(), move |tx, _| {
+                                let ip = vmware_bridge::wait_for_guest_ip_after_boot(&custom, &vmx_c);
+                                let _ = tx.send(WorkerMsg::BootIpReady {
+                                    vm_id: id_c,
+                                    gen,
+                                    ip,
+                                });
+                            });
+                        }
+                        self.push_log(LogLevel::Success, msg);
+                    }
+                    Err(e) => self.push_log(
+                        LogLevel::Error,
+                        if i18n::is_en() {
+                            format!("Failed to open VMware Console: {}", e)
+                        } else {
+                            format!("打开 VMware 控制台失败：{}", e)
+                        },
+                    ),
+                },
+                WorkerMsg::ShortcutsMigrated(cnt) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        if i18n::is_en() {
+                            format!(
+                                "Updated {} desktop shortcut(s) to the stable launcher path",
+                                cnt
+                            )
+                        } else {
+                            format!("已自动将 {} 个旧桌面快捷方式更新为固定启动路径", cnt)
+                        },
+                    );
+                }
             }
         }
+    }
+
+    /// 懒加载 32×32 编译期超采样品牌图标纹理（供设置页「关于」展示，与窗口/托盘图标同源）
+    pub fn brand_icon_texture_id(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        self.brand_icon_tex
+            .get_or_insert_with(|| {
+                let icon = crate::ui::theme::generate_window_icon();
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                ctx.load_texture(
+                    "vmra_brand_icon_32",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .id()
     }
 
     /// 图标加载：按索引零拷贝读取已发布应用图标（拆分借用 `store` 与 `icons`，免去调用方克隆 `vm_id`/`alias`）

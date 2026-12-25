@@ -626,8 +626,25 @@ fn build_cli_aumid(target: &CliTarget) -> String {
     }
 }
 
+fn relaunch_from_stable_mirror(
+    mirror_exe: &std::path::Path,
+    autostart_launch: bool,
+    replace_running: bool,
+) -> bool {
+    let mut cmd = std::process::Command::new(mirror_exe);
+    cmd.arg("--no-reexec");
+    if autostart_launch {
+        cmd.arg("--autostart");
+    }
+    if replace_running {
+        cmd.arg("--replace-running");
+    }
+    cmd.spawn().is_ok()
+}
+
 fn main() -> eframe::Result<()> {
     install_panic_hook();
+    store::cleanup_stale_mirror_files();
 
     if let Some(target) = parse_cli_target() {
         // 快捷方式启动器使用独立 AUMID（且不加单实例锁，支持并行秒开多个 RemoteApp）
@@ -635,30 +652,95 @@ fn main() -> eframe::Result<()> {
         return run_cli_mode(target);
     }
 
-    let autostart_launch = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
+    let args: Vec<String> = std::env::args().collect();
+    let autostart_launch = args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"));
+    let no_reexec = args.iter().any(|a| a.eq_ignore_ascii_case("--no-reexec"));
+    let replace_running = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--replace-running"));
 
-    // 主界面防双开：若已有主窗口在运行，手动启动时将其还原并前置（含托盘隐藏态），自启触发时静默退出；
-    // 若未找到已有窗口（说明上一个实例正在收尾退出），短暂重试获取互斥锁，避免紧接着重启时漏启动。
-    let _singleton_guard = match SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
-        Some(g) => g,
-        None => {
-            if autostart_launch || activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
-                return Ok(());
-            }
-            let mut acquired = None;
-            for _ in 0..8 {
-                thread::sleep(std::time::Duration::from_millis(50));
-                if let Some(g) = SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
-                    acquired = Some(g);
-                    break;
+    // 固定启动器副本同步 + 防版本混用：
+    // - 外部下载/移动位置启动时，自动将新版热替换至 `%APPDATA%\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe`，
+    //   并转交固定副本运行，彻底解除对原下载文件的占用，且桌面快捷方式与开机自启永不失效；
+    // - 误点更低旧版时严格拒绝降级，直接转交固定副本中的新版运行。
+    if !no_reexec {
+        match store::sync_stable_runtime_mirror() {
+            store::MirrorSyncOutcome::RunningFromMirror(_)
+            | store::MirrorSyncOutcome::FallbackCurrent(_) => {}
+            store::MirrorSyncOutcome::RelaunchFromMirror {
+                mirror_exe,
+                upgraded,
+            } => {
+                // 若未发生升级且已有主窗口在运行，直接唤醒已有实例即可，免去额外拉起一次进程
+                if !upgraded {
+                    if let Some(_g) = SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+                        drop(_g);
+                    } else {
+                        if !autostart_launch {
+                            let _ = activate_existing_window_by_title(MAIN_WINDOW_TITLE);
+                        }
+                        return Ok(());
+                    }
                 }
-                if activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
+                if relaunch_from_stable_mirror(&mirror_exe, autostart_launch, upgraded) {
                     return Ok(());
                 }
             }
-            match acquired {
-                Some(g) => g,
-                None => return Ok(()),
+            store::MirrorSyncOutcome::DelegateToNewerMirror(mirror_exe) => {
+                if relaunch_from_stable_mirror(&mirror_exe, autostart_launch, false) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 主界面防双开：
+    // - 若为新版热替换接管（--replace-running），先优雅通知旧实例退出并等待释放互斥锁，彻底杜绝版本混用；
+    // - 否则按常规单实例逻辑：唤醒已有窗口（含托盘隐藏态）并前置。
+    let _singleton_guard = match SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+        Some(g) => g,
+        None => {
+            if replace_running {
+                let _ = win_api::request_existing_instance_exit(
+                    MAIN_WINDOW_TITLE,
+                    tray::TRAY_CLASS_NAME,
+                );
+                let mut acquired = None;
+                for _ in 0..38 {
+                    thread::sleep(std::time::Duration::from_millis(80));
+                    if let Some(g) = SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+                        acquired = Some(g);
+                        break;
+                    }
+                }
+                match acquired {
+                    Some(g) => g,
+                    None => {
+                        if !autostart_launch {
+                            let _ = activate_existing_window_by_title(MAIN_WINDOW_TITLE);
+                        }
+                        return Ok(());
+                    }
+                }
+            } else {
+                if autostart_launch || activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
+                    return Ok(());
+                }
+                let mut acquired = None;
+                for _ in 0..8 {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    if let Some(g) = SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+                        acquired = Some(g);
+                        break;
+                    }
+                    if activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
+                        return Ok(());
+                    }
+                }
+                match acquired {
+                    Some(g) => g,
+                    None => return Ok(()),
+                }
             }
         }
     };
