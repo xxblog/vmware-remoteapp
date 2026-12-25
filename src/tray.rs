@@ -1,25 +1,32 @@
 use crate::i18n::{self, tr};
 use crate::model::{cmp_str_ignore_case, AppStore, VmRunState};
-use crate::tray_menu::{format_tray_menu_label, show_dark_popup_menu, TrayMenuItem};
+use crate::store;
+use crate::tray_menu::{
+    decode_png_to_tray_icon, format_tray_menu_label, placeholder_icon_label, show_dark_popup_menu,
+    TrayIconBitmap, TrayMenuIcon, TrayMenuItem,
+};
 use crate::vmware_bridge::{self, normalize_vmx_key, normalize_vmx_key_into, VmPowerAction};
 use crate::win_api::{self, Guid};
 use crate::win_api::ffi::{
     get_window_user_data, set_window_user_data, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetMessageW, GetModuleHandleW, MsgW, PostQuitMessage, RegisterClassExW,
     TranslateMessage, WndClassExW, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TRAY_FORCE_EXIT, WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_TIMER, WM_TRAY_FORCE_EXIT, WM_TRAY_REFRESH_ICON, WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use eframe::egui;
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 // 标准 Win32 系统托盘常量（全部采用公开文档化 API）
 const NIM_ADD: u32 = 0x0000_0000;
+const NIM_MODIFY: u32 = 0x0000_0001;
 const NIM_DELETE: u32 = 0x0000_0002;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
@@ -28,6 +35,8 @@ const NIF_TIP: u32 = 0x0000_0004;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const TRAY_WATCH_TIMER_ID: usize = 1;
+const TRAY_WATCH_INTERVAL_MS: u32 = 2000;
 
 const IMAGE_ICON: u32 = 1;
 const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
@@ -82,6 +91,13 @@ extern "system" {
         fu_load: u32,
     ) -> *mut c_void;
     fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+    fn SetTimer(
+        hwnd: *mut c_void,
+        n_id_event: usize,
+        u_elapse: u32,
+        lp_timer_func: *const c_void,
+    ) -> usize;
+    fn KillTimer(hwnd: *mut c_void, u_id_event: usize) -> i32;
 }
 
 /// 托盘速启菜单中的应用快照项
@@ -101,6 +117,8 @@ struct TrayVmEntry {
     vm_id: String,
     name: String,
     vmx_path: String,
+    last_ip: String,
+    rdp_port: u16,
     state: VmRunState,
     apps: Vec<TrayAppEntry>,
 }
@@ -146,6 +164,8 @@ impl TraySnapshot {
                     vm_id: vm.id.clone(),
                     name: vm.name.clone(),
                     vmx_path: vm.vmx_path.clone(),
+                    last_ip: vm.last_ip.clone(),
+                    rdp_port: vm.rdp_port,
                     state,
                     apps,
                 }
@@ -157,7 +177,8 @@ impl TraySnapshot {
         }
     }
 
-    /// 零堆分配快速指纹（循环外复用单个归一化缓冲）：用于主循环检测托盘快照是否发生变化
+    /// 零堆分配快速指纹（循环外复用单个归一化缓冲）
+    #[cfg(test)]
     pub fn compute_signature(store: &AppStore, state_map: &HashMap<String, VmRunState>) -> u64 {
         const FNV_OFFSET: u64 = 14695981039346656037;
         const FNV_PRIME: u64 = 1099511628211;
@@ -224,16 +245,55 @@ impl TraySnapshot {
     ) {
         for vm in &mut self.vms {
             let key = normalize_vmx_key(&vm.vmx_path);
-            if let Some((st, _)) = known_states.get(&key) {
+            if let Some((st, ip_opt)) = known_states.get(&key) {
                 vm.state = *st;
+                if let Some(ip) = ip_opt {
+                    if !ip.is_empty() {
+                        vm.last_ip = ip.clone();
+                    }
+                }
             }
         }
     }
 
-    /// 由托盘电源操作线程即时更新单台虚拟机运行态
-    fn set_vm_state_by_id(&mut self, vm_id: &str, state: VmRunState) {
+    /// 统计本软件库中当前处于运行中的虚拟机数量（决定托盘右下角绿三角角标与悬停提示）
+    fn running_vm_count(&self) -> usize {
+        self.vms
+            .iter()
+            .filter(|v| v.state == VmRunState::Running)
+            .count()
+    }
+
+    /// 由托盘右键即时快查同步虚拟机运行态，返回是否有任意状态发生变化
+    pub fn apply_vm_states_only(&mut self, states: &HashMap<String, VmRunState>) -> bool {
+        let mut changed = false;
+        for vm in &mut self.vms {
+            let key = normalize_vmx_key(&vm.vmx_path);
+            if let Some(&st) = states.get(&key) {
+                if vm.state != st {
+                    vm.state = st;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// 由托盘电源操作线程或空闲自动回收线程即时更新单台虚拟机运行态
+    pub fn set_vm_state_by_id(&mut self, vm_id: &str, state: VmRunState) {
         if let Some(vm) = self.vms.iter_mut().find(|v| v.vm_id == vm_id) {
             vm.state = state;
+        }
+    }
+
+    /// 同步单台虚拟机的实时 Guest IP（供空闲监控检测到 DHCP 换 IP 时刷新托盘快照）
+    pub fn set_vm_ip_by_id(&mut self, vm_id: &str, ip: &str) {
+        let trimmed = ip.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(vm) = self.vms.iter_mut().find(|v| v.vm_id == vm_id) {
+            vm.last_ip = trimmed.to_string();
         }
     }
 }
@@ -251,7 +311,19 @@ pub enum TrayEvent {
         ip: Option<String>,
     },
     BatchPowerDone(Result<String, String>),
+    StatesRefreshed {
+        states: HashMap<String, VmRunState>,
+        scan_start_epoch: u64,
+    },
     RequestExit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayPowerTarget {
+    vm_id: String,
+    vmx_path: String,
+    last_ip: String,
+    rdp_port: u16,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -265,18 +337,49 @@ enum TrayMenuAction {
         vm_id: String,
     },
     VmPower {
-        vm_id: String,
-        vmx_path: String,
+        target: TrayPowerTarget,
         action: VmPowerAction,
     },
-    SuspendAllRunning(Vec<(String, String)>),
-    ShutdownAllRunning(Vec<(String, String)>),
+    SuspendAllRunning(Vec<TrayPowerTarget>),
+    ShutdownAllRunning(Vec<TrayPowerTarget>),
     Exit,
+}
+
+type TrayAppIconCache = HashMap<(String, String), Option<Arc<TrayIconBitmap>>>;
+
+fn resolve_app_menu_icon(
+    cache: Option<&mut TrayAppIconCache>,
+    vm_id: &str,
+    alias: &str,
+    app_name: &str,
+) -> TrayMenuIcon {
+    if let Some(cache) = cache {
+        let key = (vm_id.to_string(), alias.to_string());
+        let entry = cache.entry(key).or_insert_with(|| {
+            store::load_icon_png_bytes(vm_id, alias)
+                .and_then(|bytes| decode_png_to_tray_icon(&bytes))
+        });
+        if let Some(bmp) = entry.as_ref() {
+            return TrayMenuIcon::Bitmap(Arc::clone(bmp));
+        }
+    }
+    TrayMenuIcon::Placeholder(placeholder_icon_label(app_name))
+}
+
+fn format_tray_tooltip(running_count: usize) -> String {
+    if running_count == 0 {
+        TRAY_TOOLTIP.to_string()
+    } else if i18n::is_en() {
+        format!("{} ({} running)", TRAY_TOOLTIP, running_count)
+    } else {
+        format!("{}（运行中：{} 台）", TRAY_TOOLTIP, running_count)
+    }
 }
 
 fn build_tray_menu_spec(
     snap: &TraySnapshot,
     main_visible: bool,
+    mut icon_cache: Option<&mut TrayAppIconCache>,
 ) -> (Vec<TrayMenuItem>, Vec<(u32, TrayMenuAction)>) {
     let mut root_items = Vec::new();
     let mut actions = Vec::new();
@@ -298,13 +401,14 @@ fn build_tray_menu_spec(
             tr("打开主窗口", "Open Main Window")
         }
         .into(),
+        icon: None,
         starred: false,
         enabled: true,
         is_default: true,
         danger: false,
     });
 
-    // 2. 托盘速启（优先置顶收藏应用；超过上限时自动启用鼠标滚轮滚动）
+    // 2. 托盘速启（优先置顶收藏应用；带 16×16 软件专属图标，超出上限支持滚轮滚动）
     let quick_apps = snap.quick_launch_apps(TRAY_QUICK_LIMIT);
     let multi_vm = snap.vms.len() > 1;
     if !quick_apps.is_empty() {
@@ -321,10 +425,17 @@ fn build_tray_menu_spec(
             } else {
                 app.name.clone()
             };
+            let icon = resolve_app_menu_icon(
+                icon_cache.as_deref_mut(),
+                &app.vm_id,
+                &app.alias,
+                &app.name,
+            );
             quick_items.push(TrayMenuItem::Action {
                 id,
                 label,
-                starred: app.pinned,
+                icon: Some(icon),
+                starred: false,
                 enabled: true,
                 is_default: false,
                 danger: false,
@@ -336,7 +447,7 @@ fn build_tray_menu_spec(
         });
     }
 
-    // 3. 虚拟机子菜单（直连桌面、可滚轮滚动的应用列表与电源控制）
+    // 3. 虚拟机子菜单（直连桌面、可滚轮滚动的带图标应用列表与电源控制）
     if !snap.vms.is_empty() {
         root_items.push(TrayMenuItem::Separator);
         for vm in &snap.vms {
@@ -347,6 +458,7 @@ fn build_tray_menu_spec(
             sub_items.push(TrayMenuItem::Action {
                 id: desktop_id,
                 label: tr("打开完整桌面", "Open Full Desktop").into(),
+                icon: None,
                 starred: false,
                 enabled: vm.state != VmRunState::Missing,
                 is_default: false,
@@ -361,9 +473,16 @@ fn build_tray_menu_spec(
                         vm_id: vm.vm_id.clone(),
                         alias: app.alias.clone(),
                     });
+                    let icon = resolve_app_menu_icon(
+                        icon_cache.as_deref_mut(),
+                        &vm.vm_id,
+                        &app.alias,
+                        &app.name,
+                    );
                     vm_app_items.push(TrayMenuItem::Action {
                         id: app_id,
                         label: app.name.clone(),
+                        icon: Some(icon),
                         starred: app.pinned,
                         enabled: true,
                         is_default: false,
@@ -397,6 +516,7 @@ fn build_tray_menu_spec(
                 sub_items.push(TrayMenuItem::Action {
                     id: 0,
                     label: tr("VMX 文件缺失", "VMX Missing").into(),
+                    icon: None,
                     starred: false,
                     enabled: false,
                     is_default: false,
@@ -405,13 +525,18 @@ fn build_tray_menu_spec(
             } else {
                 for &(label, action) in power_entries {
                     let pid = alloc(TrayMenuAction::VmPower {
-                        vm_id: vm.vm_id.clone(),
-                        vmx_path: vm.vmx_path.clone(),
+                        target: TrayPowerTarget {
+                            vm_id: vm.vm_id.clone(),
+                            vmx_path: vm.vmx_path.clone(),
+                            last_ip: vm.last_ip.clone(),
+                            rdp_port: vm.rdp_port,
+                        },
                         action,
                     });
                     sub_items.push(TrayMenuItem::Action {
                         id: pid,
                         label: label.into(),
+                        icon: None,
                         starred: false,
                         enabled: true,
                         is_default: false,
@@ -429,11 +554,16 @@ fn build_tray_menu_spec(
         }
 
         // 若当前有运行中虚拟机，提供一键全部挂起与全部关机快捷项
-        let running_targets: Vec<(String, String)> = snap
+        let running_targets: Vec<TrayPowerTarget> = snap
             .vms
             .iter()
             .filter(|v| v.state == VmRunState::Running)
-            .map(|v| (v.vm_id.clone(), v.vmx_path.clone()))
+            .map(|v| TrayPowerTarget {
+                vm_id: v.vm_id.clone(),
+                vmx_path: v.vmx_path.clone(),
+                last_ip: v.last_ip.clone(),
+                rdp_port: v.rdp_port,
+            })
             .collect();
         if !running_targets.is_empty() {
             let cnt = running_targets.len();
@@ -447,6 +577,7 @@ fn build_tray_menu_spec(
                 } else {
                     format!("全部挂起 ({})", cnt)
                 },
+                icon: None,
                 starred: false,
                 enabled: true,
                 is_default: false,
@@ -459,6 +590,7 @@ fn build_tray_menu_spec(
                 } else {
                     format!("全部关机 ({})", cnt)
                 },
+                icon: None,
                 starred: false,
                 enabled: true,
                 is_default: false,
@@ -473,6 +605,7 @@ fn build_tray_menu_spec(
     root_items.push(TrayMenuItem::Action {
         id: exit_id,
         label: tr("退出程序", "Quit").into(),
+        icon: None,
         starred: false,
         enabled: true,
         is_default: false,
@@ -482,17 +615,29 @@ fn build_tray_menu_spec(
     (root_items, actions)
 }
 
-type SharedTraySnapshot = Arc<Mutex<Arc<TraySnapshot>>>;
+pub type SharedTraySnapshot = Arc<Mutex<Arc<TraySnapshot>>>;
 
 struct TrayThreadState {
     main_hwnd: isize,
+    tray_hwnd_slot: Arc<AtomicIsize>,
     ctx: egui::Context,
     snapshot: SharedTraySnapshot,
     allow_real_exit: Arc<AtomicBool>,
+    power_state_epoch: Arc<AtomicU64>,
+    icon_cache_epoch: Arc<AtomicU64>,
+    seen_icon_cache_epoch: u64,
     event_tx: Sender<TrayEvent>,
-    h_icon: *mut c_void,
+    h_icon_idle: *mut c_void,
+    h_icon_running: *mut c_void,
     msg_taskbar_created: u32,
     icon_added: bool,
+    last_icon_running: bool,
+    last_running_count: usize,
+    last_tip_en: bool,
+    last_vmx_pids: Vec<u32>,
+    recheck_countdown: u8,
+    sync_in_flight: Arc<AtomicBool>,
+    app_icon_cache: TrayAppIconCache,
     menu_open: bool,
 }
 
@@ -500,6 +645,7 @@ struct TrayThreadState {
 pub struct TrayController {
     tray_hwnd: Arc<AtomicIsize>,
     shutdown_requested: Arc<AtomicBool>,
+    icon_cache_epoch: Arc<AtomicU64>,
     snapshot: SharedTraySnapshot,
     rx: Receiver<TrayEvent>,
     join_handle: Option<JoinHandle<()>>,
@@ -511,6 +657,7 @@ impl TrayController {
         ctx: egui::Context,
         initial_snapshot: TraySnapshot,
         allow_real_exit: Arc<AtomicBool>,
+        power_state_epoch: Arc<AtomicU64>,
     ) -> Self {
         let snapshot: SharedTraySnapshot = Arc::new(Mutex::new(Arc::new(initial_snapshot)));
         let snapshot_for_thread = snapshot.clone();
@@ -518,6 +665,8 @@ impl TrayController {
         let tray_hwnd_for_thread = tray_hwnd.clone();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let shutdown_for_thread = shutdown_requested.clone();
+        let icon_cache_epoch = Arc::new(AtomicU64::new(0));
+        let icon_epoch_for_thread = icon_cache_epoch.clone();
         let (event_tx, event_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
@@ -528,6 +677,8 @@ impl TrayController {
                     ctx,
                     snapshot_for_thread,
                     allow_real_exit,
+                    power_state_epoch,
+                    icon_epoch_for_thread,
                     event_tx,
                     tray_hwnd_for_thread,
                     shutdown_for_thread,
@@ -538,6 +689,7 @@ impl TrayController {
         Self {
             tray_hwnd,
             shutdown_requested,
+            icon_cache_epoch,
             snapshot,
             rx: event_rx,
             join_handle: handle,
@@ -552,6 +704,16 @@ impl TrayController {
         if let Ok(mut guard) = self.snapshot.lock() {
             *guard = Arc::new(snap);
         }
+        self.notify_icon_refresh();
+    }
+
+    /// 通知托盘线程下次弹出菜单前清空应用图标缓存（应用同步/发布/删除后立即生效）
+    pub fn invalidate_icon_cache(&self) {
+        self.icon_cache_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn notify_icon_refresh(&self) {
+        post_tray_icon_refresh(&self.tray_hwnd);
     }
 
     pub fn try_recv(&self) -> Option<TrayEvent> {
@@ -578,14 +740,14 @@ impl Drop for TrayController {
     }
 }
 
-fn load_tray_icon(h_instance: *mut c_void) -> *mut c_void {
+fn load_tray_icon_res(h_instance: *mut c_void, res_id: usize) -> *mut c_void {
     unsafe {
         let cx = GetSystemMetrics(SM_CXSMICON).max(16);
         let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-        // 直接复用 build.rs 嵌入的多分辨率 Command 曜石双窗 PE 图标资源 (ID = 1)
+        // 复用 build.rs 嵌入的多分辨率 Command 曜石双窗 PE 图标资源（1 = 待机，2 = 运行中带右下角绿三角 ▶）
         let icon = LoadImageW(
             h_instance,
-            1usize as *const u16,
+            res_id as *const u16,
             IMAGE_ICON,
             cx,
             cy,
@@ -594,13 +756,30 @@ fn load_tray_icon(h_instance: *mut c_void) -> *mut c_void {
         if !icon.is_null() {
             return icon;
         }
+        if res_id != 1 {
+            let fallback = LoadImageW(
+                h_instance,
+                1usize as *const u16,
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if !fallback.is_null() {
+                return fallback;
+            }
+        }
         LoadIconW(ptr::null_mut(), IDI_APPLICATION_ID as *const u16)
     }
 }
 
-fn build_notify_icon_data(hwnd: *mut c_void, h_icon: *mut c_void) -> NotifyIconDataW {
+fn build_notify_icon_data(
+    hwnd: *mut c_void,
+    h_icon: *mut c_void,
+    tooltip: &str,
+) -> NotifyIconDataW {
     let mut tip = [0u16; 128];
-    for (i, u) in TRAY_TOOLTIP.encode_utf16().take(127).enumerate() {
+    for (i, u) in tooltip.encode_utf16().take(127).enumerate() {
         tip[i] = u;
     }
     NotifyIconDataW {
@@ -622,17 +801,126 @@ fn build_notify_icon_data(hwnd: *mut c_void, h_icon: *mut c_void) -> NotifyIconD
     }
 }
 
+fn current_tray_running_count(snapshot: &SharedTraySnapshot) -> usize {
+    snapshot
+        .lock()
+        .map(|g| g.running_vm_count())
+        .unwrap_or(0)
+}
+
 unsafe fn ensure_tray_icon_state(hwnd: *mut c_void, state: &mut TrayThreadState, visible: bool) {
     if visible && !state.icon_added {
-        let nid = build_notify_icon_data(hwnd, state.h_icon);
+        let running_cnt = current_tray_running_count(&state.snapshot);
+        let running = running_cnt > 0;
+        let tip = format_tray_tooltip(running_cnt);
+        let h_icon = if running {
+            state.h_icon_running
+        } else {
+            state.h_icon_idle
+        };
+        let nid = build_notify_icon_data(hwnd, h_icon, &tip);
         if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
             state.icon_added = true;
+            state.last_icon_running = running;
+            state.last_running_count = running_cnt;
+            state.last_tip_en = i18n::is_en();
         }
     } else if !visible && state.icon_added {
-        let nid = build_notify_icon_data(hwnd, ptr::null_mut());
+        let nid = build_notify_icon_data(hwnd, ptr::null_mut(), TRAY_TOOLTIP);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         state.icon_added = false;
     }
+}
+
+/// 按当前库中运行虚拟机数量热切托盘右下角绿色播放三角 ▶ 角标与悬停提示（无变化零 syscall）
+unsafe fn sync_tray_icon_appearance(hwnd: *mut c_void, state: &mut TrayThreadState) {
+    if !state.icon_added {
+        return;
+    }
+    let running_cnt = current_tray_running_count(&state.snapshot);
+    let running = running_cnt > 0;
+    let is_en = i18n::is_en();
+    if running == state.last_icon_running
+        && running_cnt == state.last_running_count
+        && is_en == state.last_tip_en
+    {
+        return;
+    }
+    let tip = format_tray_tooltip(running_cnt);
+    let h_icon = if running {
+        state.h_icon_running
+    } else {
+        state.h_icon_idle
+    };
+    let nid = build_notify_icon_data(hwnd, h_icon, &tip);
+    if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+        state.last_icon_running = running;
+        state.last_running_count = running_cnt;
+        state.last_tip_en = is_en;
+    }
+}
+
+/// 安全投递托盘图标刷新消息：通过原子槽校验托盘窗口是否仍存活，避免销毁后向无效 HWND 发消息
+fn post_tray_icon_refresh(tray_hwnd_slot: &AtomicIsize) {
+    let hwnd = tray_hwnd_slot.load(Ordering::Acquire);
+    if hwnd != 0 {
+        win_api::post_message_raw(hwnd as *mut c_void, WM_TRAY_REFRESH_ICON, 0, 0);
+    }
+}
+
+/// 异步触发一次轻量 `vmrun list` 状态同步（绝不阻塞托盘消息线程；返回 false 表示上轮尚在途，调用方应延后补检）
+fn spawn_async_tray_state_refresh(state: &TrayThreadState) -> bool {
+    if state
+        .sync_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let snap_arc = state.snapshot.clone();
+    let epoch_arc = state.power_state_epoch.clone();
+    let event_tx = state.event_tx.clone();
+    let ctx = state.ctx.clone();
+    let in_flight = state.sync_in_flight.clone();
+    let tray_hwnd_slot = state.tray_hwnd_slot.clone();
+
+    thread::spawn(move || {
+        let (custom_vmrun, vmx_paths) = match snap_arc.lock() {
+            Ok(g) => (
+                g.custom_vmrun_path.clone(),
+                g.vms.iter().map(|v| v.vmx_path.clone()).collect::<Vec<_>>(),
+            ),
+            Err(_) => {
+                in_flight.store(false, Ordering::Release);
+                return;
+            }
+        };
+        if !vmx_paths.is_empty() {
+            let pre_epoch = epoch_arc.load(Ordering::SeqCst);
+            if let Some(fresh_states) = vmware_bridge::refresh_vm_states_fast(
+                &custom_vmrun,
+                &vmx_paths,
+                Duration::from_millis(1500),
+            ) {
+                if epoch_arc.load(Ordering::SeqCst) == pre_epoch {
+                    let mut changed = false;
+                    if let Ok(mut g) = snap_arc.lock() {
+                        changed = Arc::make_mut(&mut *g).apply_vm_states_only(&fresh_states);
+                    }
+                    if changed {
+                        post_tray_icon_refresh(&tray_hwnd_slot);
+                        let _ = event_tx.send(TrayEvent::StatesRefreshed {
+                            states: fresh_states,
+                            scan_start_epoch: pre_epoch,
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        in_flight.store(false, Ordering::Release);
+    });
+    true
 }
 
 fn spawn_self_cli(args: &[&str]) {
@@ -649,35 +937,70 @@ fn notify_show_main(state: &TrayThreadState) {
     state.ctx.request_repaint();
 }
 
+fn collect_peer_running_endpoints(
+    snap: &SharedTraySnapshot,
+    exclude_vm_id: &str,
+) -> Vec<(String, u16)> {
+    snap.lock()
+        .map(|g| {
+            g.vms
+                .iter()
+                .filter(|v| {
+                    v.vm_id != exclude_vm_id
+                        && v.state == VmRunState::Running
+                        && !v.last_ip.trim().is_empty()
+                })
+                .map(|v| (v.last_ip.clone(), v.rdp_port))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn dispatch_tray_power(
     state: &TrayThreadState,
     custom_vmrun: String,
-    vm_id: String,
-    vmx_path: String,
+    target: TrayPowerTarget,
     action: VmPowerAction,
 ) {
     let snap = state.snapshot.clone();
     let tx = state.event_tx.clone();
     let ctx = state.ctx.clone();
+    let epoch = state.power_state_epoch.clone();
+    let tray_hwnd_slot = state.tray_hwnd_slot.clone();
+    epoch.fetch_add(1, Ordering::SeqCst);
     thread::spawn(move || {
-        let res = vmware_bridge::vm_power_control(&custom_vmrun, &vmx_path, action);
+        let peers = collect_peer_running_endpoints(&snap, &target.vm_id);
+        vmware_bridge::disconnect_rdp_before_power(
+            &custom_vmrun,
+            &target.vmx_path,
+            &target.last_ip,
+            target.rdp_port,
+            &peers,
+            action,
+        );
+        let res = vmware_bridge::vm_power_control(&custom_vmrun, &target.vmx_path, action);
+        epoch.fetch_add(1, Ordering::SeqCst);
         if res.is_ok() {
             let next_state = action.next_run_state();
             if let Ok(mut g) = snap.lock() {
-                Arc::make_mut(&mut *g).set_vm_state_by_id(&vm_id, next_state);
+                Arc::make_mut(&mut *g).set_vm_state_by_id(&target.vm_id, next_state);
             }
+            post_tray_icon_refresh(&tray_hwnd_slot);
         }
         let need_ip = res.is_ok() && action.next_run_state() == VmRunState::Running;
         let _ = tx.send(TrayEvent::PowerDone {
-            vmx_path: vmx_path.clone(),
+            vmx_path: target.vmx_path.clone(),
             action,
             res,
         });
         ctx.request_repaint();
 
         if need_ip {
-            let ip = vmware_bridge::wait_for_guest_ip_after_boot(&custom_vmrun, &vmx_path);
-            let _ = tx.send(TrayEvent::BootIpReady { vm_id, ip });
+            let ip = vmware_bridge::wait_for_guest_ip_after_boot(&custom_vmrun, &target.vmx_path);
+            let _ = tx.send(TrayEvent::BootIpReady {
+                vm_id: target.vm_id,
+                ip,
+            });
             ctx.request_repaint();
         }
     });
@@ -686,34 +1009,48 @@ fn dispatch_tray_power(
 fn dispatch_tray_batch_power(
     state: &TrayThreadState,
     custom_vmrun: String,
-    targets: Vec<(String, String)>,
+    targets: Vec<TrayPowerTarget>,
     action: VmPowerAction,
 ) {
     let snap = state.snapshot.clone();
     let tx = state.event_tx.clone();
     let ctx = state.ctx.clone();
+    let epoch = state.power_state_epoch.clone();
+    let tray_hwnd_slot = state.tray_hwnd_slot.clone();
     let next_state = action.next_run_state();
     let (verb_zh, verb_en) = match action {
         VmPowerAction::Suspend => ("挂起", "suspended"),
         VmPowerAction::ShutdownSoft => ("关机", "shut down"),
         _ => ("操作", "processed"),
     };
+    epoch.fetch_add(1, Ordering::SeqCst);
     thread::spawn(move || {
         let mut ok_cnt = 0usize;
         let mut err_msgs: Vec<String> = Vec::new();
-        for (vm_id, vmx_path) in targets {
-            let res = vmware_bridge::vm_power_control(&custom_vmrun, &vmx_path, action);
+        for target in targets {
+            let peers = collect_peer_running_endpoints(&snap, &target.vm_id);
+            vmware_bridge::disconnect_rdp_before_power(
+                &custom_vmrun,
+                &target.vmx_path,
+                &target.last_ip,
+                target.rdp_port,
+                &peers,
+                action,
+            );
+            let res = vmware_bridge::vm_power_control(&custom_vmrun, &target.vmx_path, action);
+            epoch.fetch_add(1, Ordering::SeqCst);
             match &res {
                 Ok(_) => {
                     ok_cnt += 1;
                     if let Ok(mut g) = snap.lock() {
-                        Arc::make_mut(&mut *g).set_vm_state_by_id(&vm_id, next_state);
+                        Arc::make_mut(&mut *g).set_vm_state_by_id(&target.vm_id, next_state);
                     }
+                    post_tray_icon_refresh(&tray_hwnd_slot);
                 }
                 Err(e) => err_msgs.push(e.clone()),
             }
             let _ = tx.send(TrayEvent::PowerDone {
-                vmx_path,
+                vmx_path: target.vmx_path,
                 action,
                 res,
             });
@@ -761,8 +1098,10 @@ unsafe fn perform_graceful_app_exit(hwnd: *mut c_void, state: &mut TrayThreadSta
     let main_iconic = win_api::is_window_iconic_hwnd(state.main_hwnd);
     if should_fast_exit_from_tray(main_visible, main_iconic) {
         // 主窗口隐藏在托盘或最小化时，Windows 不会向其投递 WM_PAINT，eframe 无法唤醒 update() 响应关闭；
-        // 先等待可能进行中的写盘安全落盘，再销毁托盘宿主窗口并退出进程，由内核立刻释放单实例互斥锁。
+        // 先等待可能进行中的写盘安全落盘，再清理定时器并销毁托盘宿主窗口后退出进程，由内核立刻释放单实例互斥锁。
         crate::store::flush_pending_store_io();
+        let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
+        state.tray_hwnd_slot.store(0, Ordering::Release);
         set_window_user_data(hwnd, 0);
         let _ = DestroyWindow(hwnd);
         std::process::exit(0);
@@ -795,18 +1134,8 @@ unsafe fn execute_tray_menu_action(
         TrayMenuAction::LaunchDesktop { vm_id } => {
             spawn_self_cli(&["--desktop", &vm_id]);
         }
-        TrayMenuAction::VmPower {
-            vm_id,
-            vmx_path,
-            action,
-        } => {
-            dispatch_tray_power(
-                state,
-                custom_vmrun_path.to_string(),
-                vm_id,
-                vmx_path,
-                action,
-            );
+        TrayMenuAction::VmPower { target, action } => {
+            dispatch_tray_power(state, custom_vmrun_path.to_string(), target, action);
         }
         TrayMenuAction::SuspendAllRunning(targets) => {
             dispatch_tray_batch_power(
@@ -830,25 +1159,86 @@ unsafe fn execute_tray_menu_action(
     }
 }
 
-/// 弹出深色托盘右键菜单：严格在进入模态消息循环前释放 `&mut TrayThreadState`，
-/// 杜绝嵌套消息重入 `tray_wnd_proc` 时产生 Rust aliasing `&mut` 未定义行为。
+/// 弹出深色托盘右键菜单：严格在进入模态消息循环前释放 `&mut TrayThreadState`。
+/// 99.9% 情况下后台 2 秒进程监听已实时同步好状态，右键 0 延迟秒弹；
+/// 仅在刚刚开关机未满 2 秒的极罕见瞬间，0.3ms 进程快照检测到变化后才补查一次确保状态 100% 准确。
 unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadState) {
-    let (snap, main_hwnd) = {
+    let cur_pids = win_api::list_vmware_vmx_pids();
+    let (mut snap, main_hwnd, pids_just_changed, snapshot_arc, epoch_arc, event_tx, ctx) = {
         let state = &mut *state_ptr;
         if state.menu_open {
             return;
         }
         state.menu_open = true;
+        let changed = cur_pids != state.last_vmx_pids;
+        if changed {
+            if cur_pids.len() > state.last_vmx_pids.len() {
+                state.recheck_countdown = 1;
+            }
+            state.last_vmx_pids = cur_pids;
+        }
         let snap = state
             .snapshot
             .lock()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|_| Arc::new(TraySnapshot::default()));
-        (snap, state.main_hwnd)
+        (
+            snap,
+            state.main_hwnd,
+            changed,
+            state.snapshot.clone(),
+            state.power_state_epoch.clone(),
+            state.event_tx.clone(),
+            state.ctx.clone(),
+        )
     };
 
+    let mut fast_refresh_missed = false;
+    if pids_just_changed && !snap.vms.is_empty() {
+        let pre_epoch = epoch_arc.load(Ordering::SeqCst);
+        let vmx_paths: Vec<String> = snap.vms.iter().map(|v| v.vmx_path.clone()).collect();
+        if let Some(fresh_states) = vmware_bridge::refresh_vm_states_fast(
+            &snap.custom_vmrun_path,
+            &vmx_paths,
+            Duration::from_millis(700),
+        ) {
+            if epoch_arc.load(Ordering::SeqCst) == pre_epoch {
+                let mut changed = false;
+                if let Ok(mut g) = snapshot_arc.lock() {
+                    changed = Arc::make_mut(&mut *g).apply_vm_states_only(&fresh_states);
+                    snap = Arc::clone(&*g);
+                }
+                if changed {
+                    let _ = event_tx.send(TrayEvent::StatesRefreshed {
+                        states: fresh_states,
+                        scan_start_epoch: pre_epoch,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            fast_refresh_missed = true;
+        }
+    }
+
     let main_visible = win_api::is_window_visible_hwnd(main_hwnd);
-    let (items, actions) = build_tray_menu_spec(&snap, main_visible);
+    let (items, actions) = {
+        let live_ptr = get_window_user_data(hwnd) as *mut TrayThreadState;
+        if live_ptr.is_null() {
+            return;
+        }
+        let state = &mut *live_ptr;
+        if fast_refresh_missed {
+            state.recheck_countdown = state.recheck_countdown.max(1);
+        }
+        let cur_icon_epoch = state.icon_cache_epoch.load(Ordering::Acquire);
+        if cur_icon_epoch != state.seen_icon_cache_epoch {
+            state.app_icon_cache.clear();
+            state.seen_icon_cache_epoch = cur_icon_epoch;
+        }
+        sync_tray_icon_appearance(hwnd, state);
+        build_tray_menu_spec(&snap, main_visible, Some(&mut state.app_icon_cache))
+    };
     let chosen = show_dark_popup_menu(hwnd, &items);
 
     // 模态菜单返回后重新校验窗口状态指针，避免退出消息期间已摘除指针导致悬垂引用
@@ -893,11 +1283,39 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
+            WM_TRAY_REFRESH_ICON => {
+                sync_tray_icon_appearance(hwnd, &mut *state_ptr);
+                return 0;
+            }
+            WM_TIMER if wparam == TRAY_WATCH_TIMER_ID => {
+                let state = &mut *state_ptr;
+                sync_tray_icon_appearance(hwnd, state);
+                if !state.menu_open {
+                    let cur_pids = win_api::list_vmware_vmx_pids();
+                    if cur_pids != state.last_vmx_pids {
+                        if cur_pids.len() > state.last_vmx_pids.len() {
+                            // 刚开机瞬间极小概率 vmrun list 尚未注册，2 秒后补检一次保证绿三角准时亮起
+                            state.recheck_countdown = 1;
+                        }
+                        state.last_vmx_pids = cur_pids;
+                        if !spawn_async_tray_state_refresh(state) {
+                            // 上一轮刷新尚在途，记一次补检避免丢失本次关机/挂起同步
+                            state.recheck_countdown = state.recheck_countdown.max(1);
+                        }
+                    } else if state.recheck_countdown > 0 {
+                        if spawn_async_tray_state_refresh(state) {
+                            state.recheck_countdown -= 1;
+                        }
+                    }
+                }
+                return 0;
+            }
             WM_TRAY_FORCE_EXIT => {
                 perform_graceful_app_exit(hwnd, &mut *state_ptr);
                 return 0;
             }
             WM_TRAY_SHUTDOWN => {
+                let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
                 ensure_tray_icon_state(hwnd, &mut *state_ptr, false);
                 // 先清空 user_data 再 DestroyWindow，防止同步 WM_DESTROY 重入时重复借用 state_ptr
                 set_window_user_data(hwnd, 0);
@@ -905,6 +1323,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
                 ensure_tray_icon_state(hwnd, &mut *state_ptr, false);
                 PostQuitMessage(0);
                 return 0;
@@ -924,6 +1343,8 @@ fn run_tray_thread(
     ctx: egui::Context,
     snapshot: SharedTraySnapshot,
     allow_real_exit: Arc<AtomicBool>,
+    power_state_epoch: Arc<AtomicU64>,
+    icon_cache_epoch: Arc<AtomicU64>,
     event_tx: Sender<TrayEvent>,
     tray_hwnd_slot: Arc<AtomicIsize>,
     shutdown_requested: Arc<AtomicBool>,
@@ -976,17 +1397,31 @@ fn run_tray_thread(
 
         let taskbar_msg_w = win_api::to_wide_null(OsStr::new("TaskbarCreated"));
         let msg_taskbar_created = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
-        let h_icon = load_tray_icon(h_instance);
+        let h_icon_idle = load_tray_icon_res(h_instance, 1);
+        let h_icon_running = load_tray_icon_res(h_instance, 2);
+        let initial_pids = win_api::list_vmware_vmx_pids();
 
         let state_box = Box::new(TrayThreadState {
             main_hwnd,
+            tray_hwnd_slot: tray_hwnd_slot.clone(),
             ctx,
             snapshot,
             allow_real_exit,
+            power_state_epoch,
+            icon_cache_epoch,
+            seen_icon_cache_epoch: 0,
             event_tx,
-            h_icon,
+            h_icon_idle,
+            h_icon_running,
             msg_taskbar_created,
             icon_added: false,
+            last_icon_running: false,
+            last_running_count: 0,
+            last_tip_en: i18n::is_en(),
+            last_vmx_pids: initial_pids,
+            recheck_countdown: 0,
+            sync_in_flight: Arc::new(AtomicBool::new(false)),
+            app_icon_cache: HashMap::new(),
             menu_open: false,
         });
         let state_ptr = Box::into_raw(state_box);
@@ -1002,6 +1437,7 @@ fn run_tray_thread(
         }
 
         ensure_tray_icon_state(hwnd, &mut *state_ptr, true);
+        let _ = SetTimer(hwnd, TRAY_WATCH_TIMER_ID, TRAY_WATCH_INTERVAL_MS, ptr::null());
 
         let mut msg: MsgW = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -1066,7 +1502,7 @@ mod tests {
         let snap2 = TraySnapshot::from_store(&store, &state_map);
         let quick2 = snap2.quick_launch_apps(8);
         assert!(quick2.is_empty());
-        let (items_unpinned, _) = build_tray_menu_spec(&snap2, true);
+        let (items_unpinned, _) = build_tray_menu_spec(&snap2, true, None);
         assert!(!items_unpinned
             .iter()
             .any(|it| matches!(it, TrayMenuItem::ScrollGroup { .. })));
@@ -1104,15 +1540,18 @@ mod tests {
         state_map.insert(normalize_vmx_key(r"D:\gone.vmx"), VmRunState::Missing);
 
         let mut snap = TraySnapshot::from_store(&store, &state_map);
-        let (items, actions) = build_tray_menu_spec(&snap, true);
+        assert_eq!(snap.running_vm_count(), 1);
+        assert!(format_tray_tooltip(1).contains('1'));
+        assert_eq!(format_tray_tooltip(0), TRAY_TOOLTIP);
+        let (items, actions) = build_tray_menu_spec(&snap, true, None);
 
         // 顶部显隐项：显示主窗口（默认加粗项）
         assert!(matches!(
             &items[0],
-            TrayMenuItem::Action { label, is_default: true, .. }
+            TrayMenuItem::Action { label, is_default: true, icon: None, .. }
                 if label == tr("显示主窗口", "Show Main Window")
         ));
-        // 多机场景下速启项封装在 ScrollGroup 中，应带 (Win11) 后缀、starred = true 且仅显示置顶项
+        // 多机场景下速启项封装在 ScrollGroup 中，应带 (Win11) 后缀且具备专属应用图标
         let quick_group = items
             .iter()
             .find_map(|it| match it {
@@ -1123,7 +1562,7 @@ mod tests {
         assert_eq!(quick_group.1, TRAY_QUICK_VISIBLE_MAX);
         assert!(quick_group.0.iter().any(|it| matches!(
             it,
-            TrayMenuItem::Action { label, starred: true, .. } if label == "App 00 (Win11)"
+            TrayMenuItem::Action { label, icon: Some(_), .. } if label == "App 00 (Win11)"
         )));
 
         // Win11 子菜单中应用列表封装在 ScrollGroup 中（20 个应用全部保留并支持滚轮滚动，视口上限 8 行）
@@ -1180,7 +1619,8 @@ mod tests {
 
         // 状态更新与隐藏态验证
         snap.set_vm_state_by_id(&vm1_id, VmRunState::Suspended);
-        let (items_hidden, actions_hidden) = build_tray_menu_spec(&snap, false);
+        assert_eq!(snap.running_vm_count(), 0);
+        let (items_hidden, actions_hidden) = build_tray_menu_spec(&snap, false, None);
         assert!(matches!(
             &items_hidden[0],
             TrayMenuItem::Action { label, .. } if label == tr("打开主窗口", "Open Main Window")
@@ -1197,6 +1637,12 @@ mod tests {
         );
         snap.update_vm_states_from_known(&known);
         assert_eq!(snap.vms[0].state, VmRunState::Running);
+
+        let mut fast = HashMap::new();
+        fast.insert(normalize_vmx_key(r"D:\w11.vmx"), VmRunState::Stopped);
+        assert!(snap.apply_vm_states_only(&fast));
+        assert_eq!(snap.vms[0].state, VmRunState::Stopped);
+        assert!(!snap.apply_vm_states_only(&fast));
 
         // 隐藏在托盘或最小化态时必须走托盘直接退出路径，避免 WM_PAINT 缺失导致僵尸进程
         assert!(should_fast_exit_from_tray(false, false));

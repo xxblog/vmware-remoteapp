@@ -1,7 +1,10 @@
 use crate::i18n::{self, tr, AppLanguage};
+use crate::idle_monitor::{
+    IdleCountdownStatus, IdleMonitorEvent, IdleMonitorHandle, IdleVmConfig,
+};
 use crate::model::{
-    now_unix_secs, AppStore, CandidateScanResult, HealthItem, PublishedApp, RdpPreset, VmRecord,
-    VmRunState,
+    now_unix_secs, AppStore, CandidateScanResult, HealthItem, IdlePowerAction, PublishedApp,
+    RdpPreset, VmRecord, VmRunState,
 };
 use crate::tray::{TrayController, TrayEvent, TraySnapshot};
 use crate::ui::theme::{
@@ -15,9 +18,11 @@ use crate::win_api::{self, trim_process_working_set, StartupWindowCloak};
 use crate::{rdp_engine, store, vmware_bridge};
 use base64::Engine;
 use eframe::egui;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -140,6 +145,9 @@ pub struct VmSettingsDraft {
     pub preset_id: String,
     pub auto_inject_rdp_cred: bool,
     pub headless_wake: bool,
+    pub idle_auto_power: bool,
+    pub idle_timeout_mins: u32,
+    pub idle_power_action: IdlePowerAction,
 }
 
 impl VmSettingsDraft {
@@ -153,6 +161,9 @@ impl VmSettingsDraft {
             preset_id: vm.preset_id.clone(),
             auto_inject_rdp_cred: vm.auto_inject_rdp_cred,
             headless_wake: vm.headless_wake,
+            idle_auto_power: vm.idle_auto_power,
+            idle_timeout_mins: vm.effective_idle_timeout_mins(),
+            idle_power_action: vm.idle_power_action,
         }
     }
 
@@ -165,6 +176,9 @@ impl VmSettingsDraft {
             || self.preset_id != vm.preset_id
             || self.auto_inject_rdp_cred != vm.auto_inject_rdp_cred
             || self.headless_wake != vm.headless_wake
+            || self.idle_auto_power != vm.idle_auto_power
+            || self.idle_timeout_mins != vm.effective_idle_timeout_mins()
+            || self.idle_power_action != vm.idle_power_action
     }
 }
 
@@ -454,6 +468,7 @@ enum WorkerMsg {
         scanned: Vec<ScannedVm>,
         known_states: HashMap<String, (VmRunState, Option<String>)>,
         silent: bool,
+        scan_start_epoch: u64,
     },
     PowerDone {
         vm_id: String,
@@ -522,6 +537,7 @@ enum WorkerMsg {
         res: Result<String, String>,
     },
     ShortcutsMigrated(usize),
+    IdleEvent(IdleMonitorEvent),
 }
 
 enum LaunchKind {
@@ -588,14 +604,17 @@ pub struct VmraCompanionApp {
     main_hwnd: Option<isize>,
     tray: Option<TrayController>,
     allow_real_exit: Arc<AtomicBool>,
+    power_state_epoch: Arc<AtomicU64>,
     hidden_in_tray: bool,
     /// 静默自启进托盘时等待 eframe 首帧 `post_rendering()` 结束后的隐藏倒计时（0 = 无需隐藏）
     pending_initial_hide_frames: u8,
     /// 已完成的启动渲染帧计数（用于无 DWM 斗篷环境下仍确保托盘延后到首帧 ShowWindow 之后创建）
     startup_frames_drawn: u8,
     tray_dirty: bool,
-    last_tray_snapshot_sig: u64,
     window_cloak: StartupWindowCloak,
+    idle_monitor: IdleMonitorHandle,
+    vmx_display_name_cache: HashMap<String, Option<String>>,
+    last_idle_snapshot_sig: Option<u64>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 }
@@ -856,6 +875,12 @@ impl VmraCompanionApp {
         };
 
         let allow_real_exit = Arc::new(AtomicBool::new(false));
+        let power_state_epoch = Arc::new(AtomicU64::new(0));
+        let tx_idle = tx.clone();
+        let idle_monitor =
+            IdleMonitorHandle::start(cc.egui_ctx.clone(), power_state_epoch.clone(), move |ev| {
+                let _ = tx_idle.send(WorkerMsg::IdleEvent(ev));
+            });
         let mut app = Self {
             store,
             state_map: HashMap::new(),
@@ -901,12 +926,15 @@ impl VmraCompanionApp {
             main_hwnd,
             tray: None,
             allow_real_exit,
+            power_state_epoch,
             hidden_in_tray: start_hidden,
             pending_initial_hide_frames: if start_hidden { 2 } else { 0 },
             startup_frames_drawn: 0,
             tray_dirty: true,
-            last_tray_snapshot_sig: 0,
             window_cloak,
+            idle_monitor,
+            vmx_display_name_cache: HashMap::new(),
+            last_idle_snapshot_sig: None,
             tx,
             rx,
         };
@@ -935,6 +963,7 @@ impl VmraCompanionApp {
         if start_hidden && app.store.minimize_to_tray {
             app.ensure_tray_active(&cc.egui_ctx);
         }
+        app.sync_idle_monitor_snapshot();
         app.scan_local_vms(cc.egui_ctx.clone(), start_hidden);
         if start_hidden {
             trim_process_working_set();
@@ -1133,6 +1162,7 @@ impl VmraCompanionApp {
     pub fn remove_vm_from_library(&mut self, vm_id: &str) {
         let removed = self.store.vms.iter().find(|v| v.id == vm_id).cloned();
         let name = removed.as_ref().map(|v| v.name.clone()).unwrap_or_default();
+        let removed_vmx = removed.as_ref().map(|v| v.vmx_path.clone());
 
         // 凭据删除与沙箱目录清理由后台线程完成，不阻塞 UI 线程
         let id_owned = vm_id.to_string();
@@ -1144,6 +1174,9 @@ impl VmraCompanionApp {
         });
 
         self.store.vms.retain(|v| v.id != vm_id);
+        if let Some(ref vmx) = removed_vmx {
+            self.vmx_display_name_cache.remove(vmx);
+        }
         self.rebuild_known_vmx_keys();
         self.vm_ui.remove(vm_id);
         self.candidates_by_vm.remove(vm_id);
@@ -1156,6 +1189,9 @@ impl VmraCompanionApp {
         }
         self.global_selected_apps.retain(|(vid, _)| vid != vm_id);
         self.icons.release_vm_all(vm_id);
+        if let Some(ref tray) = self.tray {
+            tray.invalidate_icon_cache();
+        }
 
         if self.active_tab == ActiveTab::Vm(vm_id.to_string()) {
             self.active_tab = ActiveTab::AllApps;
@@ -1401,11 +1437,9 @@ impl VmraCompanionApp {
 
     fn ensure_tray_active(&mut self, ctx: &egui::Context) {
         let snap = TraySnapshot::from_store(&self.store, &self.state_map);
-        let sig = TraySnapshot::compute_signature(&self.store, &self.state_map);
         self.tray_dirty = false;
         if let Some(ref tray) = self.tray {
             tray.update_snapshot(snap);
-            self.last_tray_snapshot_sig = sig;
             return;
         }
         let tray = TrayController::start(
@@ -1413,9 +1447,86 @@ impl VmraCompanionApp {
             ctx.clone(),
             snap,
             self.allow_real_exit.clone(),
+            self.power_state_epoch.clone(),
         );
+        self.idle_monitor
+            .set_tray_snapshot(Some(tray.snapshot_handle()));
         self.tray = Some(tray);
-        self.last_tray_snapshot_sig = sig;
+    }
+
+    fn compute_idle_snapshot_sig(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.store.custom_vmrun_path.hash(&mut h);
+        self.store.vms.len().hash(&mut h);
+        for vm in &self.store.vms {
+            vm.id.hash(&mut h);
+            vm.name.hash(&mut h);
+            vm.vmx_path.hash(&mut h);
+            vm.last_ip.hash(&mut h);
+            vm.rdp_port.hash(&mut h);
+            (self.vm_run_state(vm) as u8).hash(&mut h);
+            self.is_vm_busy(&vm.id).hash(&mut h);
+            vm.idle_auto_power.hash(&mut h);
+            vm.effective_idle_timeout_mins().hash(&mut h);
+            (vm.idle_power_action as u8).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn sync_idle_monitor_snapshot(&mut self) {
+        let sig = self.compute_idle_snapshot_sig();
+        if self.last_idle_snapshot_sig == Some(sig) {
+            return;
+        }
+        self.last_idle_snapshot_sig = Some(sig);
+
+        let mut vms_out = Vec::with_capacity(self.store.vms.len());
+        for vm in &self.store.vms {
+            let vmx_display_name = if vm.idle_auto_power {
+                self.vmx_display_name_cache
+                    .entry(vm.vmx_path.clone())
+                    .or_insert_with(|| vmware_bridge::read_vmx_display_name(&vm.vmx_path))
+                    .clone()
+            } else {
+                None
+            };
+            vms_out.push(IdleVmConfig {
+                vm_id: vm.id.clone(),
+                vm_name: vm.name.clone(),
+                vmx_path: vm.vmx_path.clone(),
+                vmx_display_name,
+                last_ip: vm.last_ip.clone(),
+                rdp_port: vm.rdp_port,
+                run_state: self.vm_run_state(vm),
+                busy: self.is_vm_busy(&vm.id),
+                enabled: vm.idle_auto_power,
+                timeout_mins: vm.effective_idle_timeout_mins(),
+                action: vm.idle_power_action,
+            });
+        }
+        self.idle_monitor
+            .update_snapshot(self.store.custom_vmrun_path.clone(), vms_out);
+    }
+
+    pub fn idle_countdown_for(&self, vm_id: &str) -> Option<IdleCountdownStatus> {
+        self.idle_monitor.countdown_for(vm_id)
+    }
+
+    pub fn snooze_idle_for_vm(&mut self, vm_id: &str) {
+        let Some(vm) = self.store.vms.iter().find(|v| v.id == vm_id) else {
+            return;
+        };
+        let mins = vm.effective_idle_timeout_mins();
+        let name = vm.name.clone();
+        self.idle_monitor.snooze_vm(vm_id, mins);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Snoozed idle auto-reclaim for '{}' by {} min", name, mins)
+            } else {
+                format!("已将「{}」的空闲自动回收延后 {} 分钟", name, mins)
+            },
+        );
     }
 
     fn sync_tray_snapshot_if_needed(&mut self) {
@@ -1426,11 +1537,8 @@ impl VmraCompanionApp {
         let Some(ref tray) = self.tray else {
             return;
         };
-        let sig = TraySnapshot::compute_signature(&self.store, &self.state_map);
-        if sig != self.last_tray_snapshot_sig {
-            tray.update_snapshot(TraySnapshot::from_store(&self.store, &self.state_map));
-            self.last_tray_snapshot_sig = sig;
-        }
+        // 不再依赖主线程单侧签名缓存过滤，防止后台托盘/空闲监控线程修改快照后发生失步拦截
+        tray.update_snapshot(TraySnapshot::from_store(&self.store, &self.state_map));
     }
 
     /// 立即生效并持久化「最小化到系统托盘与速启」设置
@@ -1439,6 +1547,7 @@ impl VmraCompanionApp {
         if enabled {
             self.ensure_tray_active(ctx);
         } else {
+            self.idle_monitor.set_tray_snapshot(None);
             if let Some(mut tray) = self.tray.take() {
                 tray.shutdown();
             }
@@ -1448,9 +1557,15 @@ impl VmraCompanionApp {
             self.push_log(
                 LogLevel::Success,
                 if enabled {
-                    "已开启系统托盘与速启：右键托盘可快速启动应用或控制虚拟机，关闭窗口将收进托盘"
+                    tr(
+                        "已开启系统托盘与速启：右键托盘可快速启动应用或控制虚拟机，关闭窗口将收进托盘",
+                        "System tray enabled: right-click tray to quick-launch apps or manage VMs; closing hides to tray",
+                    )
                 } else {
-                    "已关闭系统托盘驻留：点击窗口关闭将直接退出程序"
+                    tr(
+                        "已关闭系统托盘驻留：点击窗口关闭将直接退出程序",
+                        "System tray disabled: closing the window will exit the application",
+                    )
                 },
             );
         }
@@ -1465,15 +1580,28 @@ impl VmraCompanionApp {
                     self.push_log(
                         LogLevel::Success,
                         if enabled {
-                            "已开启开机自动启动（已持久化写入当前用户启动项）"
+                            tr(
+                                "已开启开机自动启动（已持久化写入当前用户启动项）",
+                                "Windows startup enabled (written to current user Run registry key)",
+                            )
                         } else {
-                            "已关闭开机自动启动并清理系统启动项"
+                            tr(
+                                "已关闭开机自动启动并清理系统启动项",
+                                "Windows startup disabled and startup entry removed",
+                            )
                         },
                     );
                 }
             }
             Err(e) => {
-                self.push_log(LogLevel::Error, format!("设置开机自启失败：{}", e));
+                self.push_log(
+                    LogLevel::Error,
+                    if i18n::is_en() {
+                        format!("Failed to update Windows startup setting: {}", e)
+                    } else {
+                        format!("设置开机自启失败：{}", e)
+                    },
+                );
             }
         }
     }
@@ -1485,9 +1613,15 @@ impl VmraCompanionApp {
             self.push_log(
                 LogLevel::Info,
                 if enabled {
-                    "开机自启时将静默驻留系统托盘，不弹出主窗口"
+                    tr(
+                        "开机自启时将静默驻留系统托盘，不弹出主窗口",
+                        "Will start silently in the system tray at login",
+                    )
                 } else {
-                    "开机自启时将正常显示主窗口"
+                    tr(
+                        "开机自启时将正常显示主窗口",
+                        "Will show the main window normally at login",
+                    )
                 },
             );
         }
@@ -1518,7 +1652,11 @@ impl VmraCompanionApp {
             self.tray_dirty = true;
             self.push_log(
                 LogLevel::Success,
-                format!("「{}」网络已就绪，获取到最新 IP：{}", vm_name, new_ip),
+                if i18n::is_en() {
+                    format!("'{}' network ready, guest IP: {}", vm_name, new_ip)
+                } else {
+                    format!("「{}」网络已就绪，获取到最新 IP：{}", vm_name, new_ip)
+                },
             );
         }
     }
@@ -1549,13 +1687,39 @@ impl VmraCompanionApp {
                     res,
                 } => match res {
                     Ok(msg) => {
+                        self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
                         let key = normalize_vmx_key(&vmx_path);
-                        self.state_map.insert(key, action.next_run_state());
+                        let next_st = action.next_run_state();
+                        self.state_map.insert(key.clone(), next_st);
+                        if next_st == VmRunState::Running {
+                            if let Some(vm) = self
+                                .store
+                                .vms
+                                .iter()
+                                .find(|v| normalize_vmx_key(&v.vmx_path) == key)
+                            {
+                                self.idle_monitor.snooze_vm(&vm.id, 1);
+                            }
+                        }
                         self.tray_dirty = true;
-                        self.push_log(LogLevel::Success, format!("托盘操作：{}", msg));
+                        self.push_log(
+                            LogLevel::Success,
+                            if i18n::is_en() {
+                                format!("Tray: {}", msg)
+                            } else {
+                                format!("托盘操作：{}", msg)
+                            },
+                        );
                     }
                     Err(e) => {
-                        self.push_log(LogLevel::Error, format!("托盘电源操作失败：{}", e));
+                        self.push_log(
+                            LogLevel::Error,
+                            if i18n::is_en() {
+                                format!("Tray power action failed: {}", e)
+                            } else {
+                                format!("托盘电源操作失败：{}", e)
+                            },
+                        );
                     }
                 },
                 TrayEvent::BootIpReady { vm_id, ip } => self.apply_boot_ip_ready(&vm_id, ip),
@@ -1563,8 +1727,20 @@ impl VmraCompanionApp {
                     Ok(msg) => self.push_log(LogLevel::Success, msg),
                     Err(e) => self.push_log(LogLevel::Warn, e),
                 },
+                TrayEvent::StatesRefreshed {
+                    states,
+                    scan_start_epoch,
+                } => {
+                    if self.power_state_epoch.load(Ordering::SeqCst) == scan_start_epoch {
+                        for (k, st) in states {
+                            self.state_map.insert(k, st);
+                        }
+                    }
+                }
                 TrayEvent::RequestExit => {
                     self.allow_real_exit.store(true, Ordering::SeqCst);
+                    self.idle_monitor.request_stop();
+                    self.idle_monitor.set_tray_snapshot(None);
                     if let Some(mut tray) = self.tray.take() {
                         tray.shutdown();
                     }
@@ -1595,18 +1771,24 @@ impl VmraCompanionApp {
         let custom = self.store.custom_vmrun_path.clone();
         let known_paths: Vec<String> = self.store.vms.iter().map(|v| v.vmx_path.clone()).collect();
         let tray_snap = self.tray.as_ref().map(|t| t.snapshot_handle());
+        let epoch_arc = self.power_state_epoch.clone();
+        let scan_start_epoch = epoch_arc.load(Ordering::SeqCst);
         self.spawn_worker(ctx, move |tx, _| {
             let (scanned, known_states) =
                 vmware_bridge::discover_and_refresh_vms(&custom, &known_paths);
-            if let Some(snap) = tray_snap {
-                if let Ok(mut g) = snap.lock() {
-                    Arc::make_mut(&mut *g).update_vm_states_from_known(&known_states);
+            // 仅当扫描期间未发生更权威的电源状态变更时才回写托盘快照，彻底杜绝旧扫描覆盖新状态
+            if epoch_arc.load(Ordering::SeqCst) == scan_start_epoch {
+                if let Some(snap) = tray_snap {
+                    if let Ok(mut g) = snap.lock() {
+                        Arc::make_mut(&mut *g).update_vm_states_from_known(&known_states);
+                    }
                 }
             }
             let _ = tx.send(WorkerMsg::VmsScanned {
                 scanned,
                 known_states,
                 silent,
+                scan_start_epoch,
             });
         });
     }
@@ -1636,6 +1818,12 @@ impl VmraCompanionApp {
             VmPowerAction::PowerOffHard => tr("强制断电", "force power off"),
             VmPowerAction::Restart => tr("重启", "restart"),
         };
+        if matches!(
+            action,
+            VmPowerAction::StartHeadless | VmPowerAction::StartGui | VmPowerAction::Restart
+        ) {
+            self.idle_monitor.snooze_vm(&vm.id, 1);
+        }
         self.jobs.inc_vm(&vm.id);
         self.push_log(
             LogLevel::Info,
@@ -1648,8 +1836,32 @@ impl VmraCompanionApp {
         let custom = self.store.custom_vmrun_path.clone();
         let vm_id = vm.id.clone();
         let vmx = vm.vmx_path.clone();
+        let last_ip = vm.last_ip.clone();
+        let rdp_port = vm.rdp_port;
+        let peer_running_eps: Vec<(String, u16)> = self
+            .store
+            .vms
+            .iter()
+            .filter(|other| {
+                other.id != vm_id
+                    && self.vm_run_state(other).is_running()
+                    && !other.last_ip.trim().is_empty()
+            })
+            .map(|other| (other.last_ip.clone(), other.rdp_port))
+            .collect();
+        let epoch_arc = self.power_state_epoch.clone();
+        epoch_arc.fetch_add(1, Ordering::SeqCst);
         self.spawn_worker(ctx, move |tx, _| {
+            vmware_bridge::disconnect_rdp_before_power(
+                &custom,
+                &vmx,
+                &last_ip,
+                rdp_port,
+                &peer_running_eps,
+                action,
+            );
             let res = vmware_bridge::vm_power_control(&custom, &vmx, action);
+            epoch_arc.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(WorkerMsg::PowerDone {
                 vm_id,
                 vmx_path: vmx,
@@ -1901,6 +2113,7 @@ impl VmraCompanionApp {
             return;
         }
         let store_snap = build_lightweight_launch_store(&self.store, &vm);
+        self.idle_monitor.snooze_vm(&vm.id, 1);
         self.jobs.inc_vm(&vm.id);
         let start_msg = match &kind {
             LaunchKind::RemoteApp(app) => {
@@ -1997,6 +2210,7 @@ impl VmraCompanionApp {
     /// 直接通过本机 VMware Workstation / Player 图形窗口打开虚拟机完整控制台
     pub fn open_vm_in_vmware_window(&mut self, vm: VmRecord, ctx: egui::Context) {
         let was_running = self.vm_run_state(&vm).is_running();
+        self.idle_monitor.snooze_vm(&vm.id, 1);
         let custom = self.store.custom_vmrun_path.clone();
         let vm_id = vm.id.clone();
         let vmx_path = vm.vmx_path.clone();
@@ -2073,15 +2287,19 @@ impl VmraCompanionApp {
         scanned: Vec<ScannedVm>,
         known_states: HashMap<String, (VmRunState, Option<String>)>,
         silent: bool,
+        scan_start_epoch: u64,
     ) {
         self.jobs.dec_global();
-        self.state_map.clear();
-        for (k, (st, _)) in &known_states {
-            self.state_map.insert(k.clone(), *st);
-        }
-        for s in &scanned {
-            self.state_map
-                .insert(normalize_vmx_key(&s.vmx_path), s.run_state);
+        let state_is_fresh = self.power_state_epoch.load(Ordering::SeqCst) == scan_start_epoch;
+        if state_is_fresh {
+            self.state_map.clear();
+            for (k, (st, _)) in &known_states {
+                self.state_map.insert(k.clone(), *st);
+            }
+            for s in &scanned {
+                self.state_map
+                    .insert(normalize_vmx_key(&s.vmx_path), s.run_state);
+            }
         }
 
         let total = scanned.len();
@@ -2131,6 +2349,7 @@ impl VmraCompanionApp {
         self.jobs.dec_vm(&vm_id);
         match res {
             Ok(msg) => {
+                self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
                 let key = normalize_vmx_key(&vmx_path);
                 let next_st = action.next_run_state();
                 self.state_map.insert(key, next_st);
@@ -2151,7 +2370,14 @@ impl VmraCompanionApp {
                 }
                 self.push_log(LogLevel::Success, msg);
             }
-            Err(e) => self.push_log(LogLevel::Error, format!("电源操作失败：{}", e)),
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Power action failed: {}", e)
+                } else {
+                    format!("电源操作失败：{}", e)
+                },
+            ),
         }
     }
 
@@ -2167,6 +2393,11 @@ impl VmraCompanionApp {
                 let cnt = apps.len();
                 for alias in &updated_icon_aliases {
                     self.icons.invalidate_pub(&vm_id, alias);
+                }
+                if !updated_icon_aliases.is_empty() {
+                    if let Some(ref tray) = self.tray {
+                        tray.invalidate_icon_cache();
+                    }
                 }
                 if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
                     merge_synced_published_apps(&vm.published_apps, &mut apps);
@@ -2261,6 +2492,9 @@ impl VmraCompanionApp {
                         vm.published_apps.push(app);
                     }
                 }
+                if let Some(ref tray) = self.tray {
+                    tray.invalidate_icon_cache();
+                }
                 self.vm_ui_mut(&vm_id).selected_candidates.clear();
                 self.save_store_checked();
                 if !outcome.missing_paths.is_empty() {
@@ -2318,6 +2552,9 @@ impl VmraCompanionApp {
                 for a in &aliases {
                     self.icons.invalidate_pub(&vm_id, a);
                 }
+                if let Some(ref tray) = self.tray {
+                    tray.invalidate_icon_cache();
+                }
                 let ui_st = self.vm_ui.entry(vm_id.clone()).or_default();
                 cleanup_selection_after_apps_deleted(
                     &vm_id,
@@ -2359,6 +2596,7 @@ impl VmraCompanionApp {
         if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
             if let Some(ip) = new_ip {
                 vm.last_ip = ip;
+                self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
                 self.state_map
                     .insert(normalize_vmx_key(&vm.vmx_path), VmRunState::Running);
                 dirty = true;
@@ -2377,7 +2615,11 @@ impl VmraCompanionApp {
             let _ = store::save_store(&self.store);
         }
         match res {
-            Ok(msg) => self.push_log(LogLevel::Success, msg),
+            Ok(msg) => {
+                // 给刚启动的 mstsc.exe 预留握手建连宽限，避免最短 1 分钟档位误判
+                self.idle_monitor.snooze_vm(&vm_id, 1);
+                self.push_log(LogLevel::Success, msg);
+            }
             Err(e) => self.push_log(
                 LogLevel::Error,
                 if i18n::is_en() {
@@ -2396,7 +2638,8 @@ impl VmraCompanionApp {
                     scanned,
                     known_states,
                     silent,
-                } => self.handle_vms_scanned(scanned, known_states, silent),
+                    scan_start_epoch,
+                } => self.handle_vms_scanned(scanned, known_states, silent, scan_start_epoch),
                 WorkerMsg::PowerDone {
                     vm_id,
                     vmx_path,
@@ -2561,6 +2804,7 @@ impl VmraCompanionApp {
                 } => match res {
                     Ok(msg) => {
                         if !was_running {
+                            self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
                             let key = normalize_vmx_key(&vmx_path);
                             self.state_map.insert(key, VmRunState::Running);
                             self.tray_dirty = true;
@@ -2600,6 +2844,76 @@ impl VmraCompanionApp {
                             format!("已自动将 {} 个旧桌面快捷方式更新为固定启动路径", cnt)
                         },
                     );
+                }
+                WorkerMsg::IdleEvent(IdleMonitorEvent::ObservedState {
+                    vmx_path,
+                    state,
+                    live_ip,
+                }) => {
+                    // 被动观测事件仅同步状态与实时 IP，不递增全局 power_state_epoch 以免误废正在进行的全量扫描
+                    let key = normalize_vmx_key(&vmx_path);
+                    self.state_map.insert(key.clone(), state);
+                    if let Some(ip) = live_ip {
+                        if !ip.is_empty() {
+                            if let Some(vm) = self
+                                .store
+                                .vms
+                                .iter_mut()
+                                .find(|v| normalize_vmx_key(&v.vmx_path) == key)
+                            {
+                                if vm.last_ip != ip {
+                                    vm.last_ip = ip;
+                                    let _ = store::save_store(&self.store);
+                                }
+                            }
+                        }
+                    }
+                    self.tray_dirty = true;
+                }
+                WorkerMsg::IdleEvent(IdleMonitorEvent::PowerTriggered(ev)) => {
+                    let (verb_zh, verb_en) = match ev.action {
+                        VmPowerAction::Suspend => ("挂起", "suspended"),
+                        VmPowerAction::ShutdownSoft => ("关机", "shut down"),
+                        _ => ("回收", "reclaimed"),
+                    };
+                    match ev.res {
+                        Ok(_) => {
+                            self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
+                            let key = normalize_vmx_key(&ev.vmx_path);
+                            self.state_map.insert(key, ev.action.next_run_state());
+                            self.tray_dirty = true;
+                            self.push_log(
+                                LogLevel::Info,
+                                if i18n::is_en() {
+                                    format!(
+                                        "'{}' was idle for {} min with no active sessions and has been {}",
+                                        ev.vm_name, ev.idle_mins, verb_en
+                                    )
+                                } else {
+                                    format!(
+                                        "「{}」已空闲 {} 分钟无活动连接，已自动{}",
+                                        ev.vm_name, ev.idle_mins, verb_zh
+                                    )
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            self.push_log(
+                                LogLevel::Warn,
+                                if i18n::is_en() {
+                                    format!(
+                                        "Idle auto-reclaim ({}) failed for '{}': {}",
+                                        verb_en, ev.vm_name, e
+                                    )
+                                } else {
+                                    format!(
+                                        "「{}」空闲自动{}失败：{}",
+                                        ev.vm_name, verb_zh, e
+                                    )
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2835,12 +3149,15 @@ impl eframe::App for VmraCompanionApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.idle_monitor.request_stop();
+        self.idle_monitor.set_tray_snapshot(None);
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker(ctx);
         if self.poll_tray_events(ctx) {
             return;
         }
@@ -2849,8 +3166,12 @@ impl eframe::App for VmraCompanionApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
                 return;
-            } else if let Some(mut tray) = self.tray.take() {
-                tray.shutdown();
+            } else {
+                self.idle_monitor.request_stop();
+                self.idle_monitor.set_tray_snapshot(None);
+                if let Some(mut tray) = self.tray.take() {
+                    tray.shutdown();
+                }
             }
         }
         self.startup_frames_drawn = self.startup_frames_drawn.saturating_add(1);
@@ -2886,8 +3207,8 @@ impl eframe::App for VmraCompanionApp {
                 ctx.request_repaint();
             }
         }
-        self.poll_worker(ctx);
         self.sync_tray_snapshot_if_needed();
+        self.sync_idle_monitor_snapshot();
         self.handle_focus_auto_refresh(ctx);
         self.handle_shortcuts(ctx);
 

@@ -39,6 +39,7 @@ Need to run legacy ERP tools, isolated work software, Adobe/Office suites, or mu
 | **Window experience** | Trapped inside a heavy nested desktop box | **Native floating window** on your host taskbar & multi-monitor setup |
 | **Software inside VM** | Often requires third-party agents or manual scripts | **Zero guest agent** — only standard VMware Tools needed |
 | **VM powered off / suspended** | Manually start VM first, check DHCP IP | **Auto-wakes headlessly in background**, resolves latest IP & connects |
+| **After closing VM apps** | VM keeps idling in the background eating RAM | Optional **per-VM idle auto-suspend / shutdown** with active-session guard |
 | **RemoteApp registry & firewall** | Tedious manual registry + GPO + firewall tweaks | **7-point health check & 1-click Auto-Fix** |
 
 ---
@@ -47,7 +48,8 @@ Need to run legacy ERP tools, isolated work software, Adobe/Office suites, or mu
 
 - 🪟 **Seamless Native-Like Windows** — Apps from Windows 7, 8, 10, 11, or Windows Server run side by side with your host apps, with clipboard sync, HiDPI scaling, and multi-monitor dragging.
 - 🪶 **Single Portable EXE (~2.5 MB) & Zero Guest Agent** — Written in pure Rust with no runtime dependencies. Nothing to copy, install, or keep running inside your VMs (communicates directly through VMware Tools / `vmrun`).
-- ⚡ **Auto-Wake Desktop Shortcuts & System Tray** — Pin apps to your Windows desktop with their real icons or launch from a sleek dark Win32 tray menu. Even if the VM is shut down or suspended, it wakes silently in the background and opens your app automatically.
+- ⚡ **Auto-Wake Shortcuts & Upgraded Dark System Tray** — Pin apps to your Windows desktop with real icons, or launch from an instant-open dark Win32 tray menu with native app icons. A live green play badge ▶ on the tray icon shows when any managed VM is running (via zero-subprocess process monitoring), and clean RDP pre-disconnect eliminates stale `0x204` disconnect dialogs on suspend/shutdown.
+- 💤 **Per-VM Idle Auto-Reclaim (Auto-Suspend / Shut Down)** — Optionally reclaim RAM & CPU automatically after N idle minutes per VM (default off). Protects active RemoteApp windows, synced guest tray apps, and foreground VMware console sessions, with a live countdown & 1-click **Snooze** in the inspector.
 - 🌐 **Live Bilingual UI (English / 简体中文)** — Automatically matches your Windows language and switches live in Settings without restarting (main UI, tray menu, and wake overlay).
 - 🩺 **7-Point Health Check & One-Click Auto-Fix** — Automatically checks Windows edition, UAC/elevation, RDP state, listening port match, `TermService`, `TSAppAllowList`, and firewall rules — and fixes everything in one click.
 - 🎨 **4 Tunable RDP Presets + Safety Guardrails** — Choose from **Balanced**, **4K Ultra Sharp**, **Office Peripherals**, and **Win7 / Lightweight**, or build custom presets with live security warnings (e.g., before exposing full local drives).

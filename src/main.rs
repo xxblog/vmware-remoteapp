@@ -2,6 +2,7 @@
 
 mod app;
 mod i18n;
+mod idle_monitor;
 mod model;
 mod proc_util;
 mod rdp_engine;

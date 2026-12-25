@@ -1,6 +1,6 @@
 use crate::app::{ActiveTab, ConfirmAction, VmSubView, VmraCompanionApp};
 use crate::i18n::{self, preset_display_name, tr};
-use crate::model::{now_unix_secs, PublishedApp, VmRecord, VmRunState};
+use crate::model::{now_unix_secs, IdlePowerAction, PublishedApp, VmRecord, VmRunState};
 use crate::ui::theme::{
     danger_btn_width, draw_app_icon_or_placeholder, draw_galley_left_centered,
     draw_hairline_divider, draw_icon, draw_shimmer_bar, favorite_star_btn, ghost_icon_btn,
@@ -34,6 +34,7 @@ enum InspectorAction {
     LaunchDesktopVmware { vm_idx: usize },
     Power { vm_idx: usize, action: VmPowerAction },
     ConfirmPowerOffHard { vm_idx: usize },
+    SnoozeIdle { vm_idx: usize },
     OpenOrRunHealth { vm_idx: usize, has_existing: bool },
     RefreshLocalVms,
 }
@@ -328,6 +329,10 @@ fn apply_inspector_action(
         InspectorAction::ConfirmPowerOffHard { vm_idx } => {
             let vm = app.store.vms[vm_idx].clone();
             app.confirm_dialog = Some(ConfirmAction::PowerOffHard { vm });
+        }
+        InspectorAction::SnoozeIdle { vm_idx } => {
+            let vid = app.store.vms[vm_idx].id.clone();
+            app.snooze_idle_for_vm(&vid);
         }
         InspectorAction::OpenOrRunHealth {
             vm_idx,
@@ -752,6 +757,66 @@ fn ui_vm_control_card(
 
             ui.add_space(10.0);
             ui_vm_power_matrix(ui, card_inner_w, vm_idx, state, vm_busy, action);
+
+            if state.is_running() {
+                if let Some(cd) = app.idle_countdown_for(&vm.id) {
+                    let mins_left = (cd.remaining_secs.saturating_add(59) / 60).max(1);
+                    let cd_text = match cd.action {
+                        IdlePowerAction::Suspend => {
+                            if i18n::is_en() {
+                                format!("Idle · suspend in ~{} min", mins_left)
+                            } else {
+                                format!("空闲 · 约 {} 分钟后自动挂起", mins_left)
+                            }
+                        }
+                        IdlePowerAction::Shutdown => {
+                            if i18n::is_en() {
+                                format!("Idle · shut down in ~{} min", mins_left)
+                            } else {
+                                format!("空闲 · 约 {} 分钟后自动关机", mins_left)
+                            }
+                        }
+                    };
+                    ui.add_space(8.0);
+                    // 先从右向左固定排布「延后 / Snooze」，再把全部剩余宽度分配给左侧截断文案，杜绝英文长文挤出按钮
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_inner_w, 18.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if text_link_btn(
+                                ui,
+                                tr("延后", "Snooze"),
+                                CmdPalette::ACCENT_HOVER,
+                                11.0,
+                            )
+                            .on_hover_text(tr(
+                                "顺延一个空闲周期再检测",
+                                "Postpone auto-reclaim by one idle cycle",
+                            ))
+                            .clicked()
+                            {
+                                *action = Some(InspectorAction::SnoozeIdle { vm_idx });
+                            }
+                            ui.add_space(6.0);
+                            let left_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(cd_text)
+                                                .size(11.0)
+                                                .color(CmdPalette::AMBER),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
+            }
 
             let in_health_view =
                 matches!(&app.active_tab, ActiveTab::Vm(cur) if cur == &vm.id)

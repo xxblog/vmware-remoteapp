@@ -1,10 +1,12 @@
 use crate::app::{ConfirmAction, LogLevel, VmSettingsDraft, VmSubView, VmraCompanionApp};
 use crate::i18n::{preset_display_name, tr};
-use crate::model::{RdpPreset, VmRecord};
+use crate::model::{
+    IdlePowerAction, RdpPreset, VmRecord, MAX_IDLE_TIMEOUT_MINS, MIN_IDLE_TIMEOUT_MINS,
+};
 use crate::ui::theme::{
     card_frame, cmd_checkbox_with_label, cmd_dropdown, danger_btn, draw_galley_left_centered,
     draw_hairline_divider, draw_icon, ghost_icon_btn, hint_text, primary_btn, secondary_btn,
-    text_link_btn, CmdIcon, CmdPalette, DropdownOption,
+    segmented_control, text_link_btn, CmdIcon, CmdPalette, DropdownOption,
 };
 use crate::win_api;
 use eframe::egui;
@@ -23,6 +25,11 @@ fn apply_vm_settings_draft(vm: &mut VmRecord, draft: &VmSettingsDraft) -> Result
     vm.preset_id = draft.preset_id.clone();
     vm.auto_inject_rdp_cred = draft.auto_inject_rdp_cred;
     vm.headless_wake = draft.headless_wake;
+    vm.idle_auto_power = draft.idle_auto_power;
+    vm.idle_timeout_mins = draft
+        .idle_timeout_mins
+        .clamp(MIN_IDLE_TIMEOUT_MINS, MAX_IDLE_TIMEOUT_MINS);
+    vm.idle_power_action = draft.idle_power_action;
     Ok(())
 }
 
@@ -117,6 +124,69 @@ pub fn ui_vm_settings(
                     &mut draft.headless_wake,
                     tr("后台无窗口唤醒虚拟机", "Wake VM headless in background"),
                 );
+
+                ui.add_space(6.0);
+                cmd_checkbox_with_label(
+                    ui,
+                    &mut draft.idle_auto_power,
+                    tr(
+                        "空闲自动回收（无活动连接后休眠）",
+                        "Auto-reclaim VM when idle",
+                    ),
+                );
+                if draft.idle_auto_power {
+                    ui.add_space(6.0);
+                    ui.indent(("vm_idle_auto_power_indent", vm_id), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(tr("空闲超过", "After"))
+                                    .size(12.0)
+                                    .color(CmdPalette::TEXT_2),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut draft.idle_timeout_mins)
+                                    .range(MIN_IDLE_TIMEOUT_MINS..=MAX_IDLE_TIMEOUT_MINS)
+                                    .suffix(tr(" 分钟", " min"))
+                                    .speed(1),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(tr("自动执行", "Action"))
+                                    .size(12.0)
+                                    .color(CmdPalette::TEXT_2),
+                            );
+                            let cur_idx = match draft.idle_power_action {
+                                IdlePowerAction::Suspend => 0,
+                                IdlePowerAction::Shutdown => 1,
+                            };
+                            if let Some(new_idx) = segmented_control(
+                                ui,
+                                "vm_idle_power_action_seg",
+                                &[
+                                    (tr("挂起", "Suspend"), CmdPalette::ACCENT_HOVER),
+                                    (tr("关机", "Shut Down"), CmdPalette::AMBER),
+                                ],
+                                cur_idx,
+                            ) {
+                                draft.idle_power_action = if new_idx == 0 {
+                                    IdlePowerAction::Suspend
+                                } else {
+                                    IdlePowerAction::Shutdown
+                                };
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "无 RDP 连接且未在 VMware 控制台前台查看时计时生效（需保持主程序运行或开启系统托盘）",
+                                "Counts down when no RDP session or foreground VMware console tab is active (requires app or tray running)",
+                            ))
+                            .size(11.0)
+                            .color(CmdPalette::TEXT_3),
+                        );
+                    });
+                }
 
                 if !vm.last_ip.trim().is_empty() {
                     ui.add_space(14.0);
@@ -532,10 +602,20 @@ mod tests {
         draft.username = "  Admin  ".into();
         draft.rdp_port = 0;
         draft.wake_timeout_secs = 999;
+        draft.idle_auto_power = true;
+        draft.idle_timeout_mins = 0;
+        draft.idle_power_action = IdlePowerAction::Shutdown;
         assert!(apply_vm_settings_draft(&mut vm, &draft).is_ok());
         assert_eq!(vm.name, "Win10-办公");
         assert_eq!(vm.username, "Admin");
         assert_eq!(vm.rdp_port, 1);
         assert_eq!(vm.wake_timeout_secs, 300);
+        assert!(vm.idle_auto_power);
+        assert_eq!(vm.idle_timeout_mins, MIN_IDLE_TIMEOUT_MINS);
+        assert_eq!(vm.idle_power_action, IdlePowerAction::Shutdown);
+
+        draft.idle_timeout_mins = 999;
+        assert!(apply_vm_settings_draft(&mut vm, &draft).is_ok());
+        assert_eq!(vm.idle_timeout_mins, MAX_IDLE_TIMEOUT_MINS);
     }
 }

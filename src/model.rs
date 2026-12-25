@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub const DEFAULT_RDP_PORT: u16 = 3389;
+pub const DEFAULT_IDLE_TIMEOUT_MINS: u32 = 15;
+pub const MIN_IDLE_TIMEOUT_MINS: u32 = 1;
+pub const MAX_IDLE_TIMEOUT_MINS: u32 = 240;
 const DEFAULT_WAKE_TIMEOUT_SECS: u32 = 90;
 const MIN_WAKE_TIMEOUT_SECS: u32 = 15;
 const MAX_WAKE_TIMEOUT_SECS: u32 = 300;
@@ -152,6 +155,14 @@ impl Default for AppStore {
     }
 }
 
+/// 虚拟机空闲超时后的节能回收动作（默认挂起，保留内存现场不丢失未保存工作）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IdlePowerAction {
+    #[default]
+    Suspend,
+    Shutdown,
+}
+
 /// 单台 VMware 虚拟机完整档案（按 UUID 彻底隔离，密码落盘采用 DPAPI 加密）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmRecord {
@@ -177,6 +188,15 @@ pub struct VmRecord {
     pub headless_wake: bool,
     #[serde(default = "default_wake_timeout")]
     pub wake_timeout_secs: u32,
+    /// 空闲无活动会话超时后自动回收（挂起或关机，默认关闭）
+    #[serde(default)]
+    pub idle_auto_power: bool,
+    /// 空闲等待分钟数（1~240，默认 15 分钟）
+    #[serde(default = "default_idle_timeout_mins")]
+    pub idle_timeout_mins: u32,
+    /// 空闲到期执行动作（默认挂起）
+    #[serde(default)]
+    pub idle_power_action: IdlePowerAction,
     #[serde(default = "default_preset_id")]
     pub preset_id: String,
     /// 自定义左侧导航栏图标文字（留空按名称自动提取简短标识）
@@ -204,6 +224,10 @@ fn default_wake_timeout() -> u32 {
     DEFAULT_WAKE_TIMEOUT_SECS
 }
 
+fn default_idle_timeout_mins() -> u32 {
+    DEFAULT_IDLE_TIMEOUT_MINS
+}
+
 fn default_preset_id() -> String {
     DEFAULT_PRESET_ID.to_string()
 }
@@ -228,6 +252,9 @@ impl VmRecord {
             auto_inject_rdp_cred: true,
             headless_wake: true,
             wake_timeout_secs: default_wake_timeout(),
+            idle_auto_power: false,
+            idle_timeout_mins: default_idle_timeout_mins(),
+            idle_power_action: IdlePowerAction::Suspend,
             preset_id,
             badge_text: String::new(),
             badge_color: String::new(),
@@ -239,6 +266,11 @@ impl VmRecord {
     pub fn effective_wake_timeout_secs(&self) -> u32 {
         self.wake_timeout_secs
             .clamp(MIN_WAKE_TIMEOUT_SECS, MAX_WAKE_TIMEOUT_SECS)
+    }
+
+    pub fn effective_idle_timeout_mins(&self) -> u32 {
+        self.idle_timeout_mins
+            .clamp(MIN_IDLE_TIMEOUT_MINS, MAX_IDLE_TIMEOUT_MINS)
     }
 }
 

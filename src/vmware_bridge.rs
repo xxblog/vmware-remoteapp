@@ -154,6 +154,11 @@ fn read_vmx_meta(vmx_path: &str) -> Option<VmxMeta> {
     Some(parse_vmx_text(&text))
 }
 
+/// 读取 `.vmx` 内部的原始 `displayName`（供空闲监控精准匹配 VMware 控制台窗口标题）
+pub fn read_vmx_display_name(vmx_path: &str) -> Option<String> {
+    read_vmx_meta(vmx_path).and_then(|m| m.display_name)
+}
+
 /// 路径规范化（零额外分配复用到外部缓冲，消除正反斜杠、前缀与大小写差异）
 pub(crate) fn normalize_vmx_key_into(path: &str, out: &mut String) {
     out.clear();
@@ -383,6 +388,13 @@ fn detect_vm_run_state_with_meta(
         }
     }
     VmRunState::Stopped
+}
+
+/// 判定一台确认不在运行列表中的虚拟机当前属于已挂起、已关机还是文件缺失
+pub fn detect_offline_vm_state(vmx_path: &str) -> VmRunState {
+    let meta = read_vmx_meta(vmx_path);
+    let empty = HashSet::new();
+    detect_vm_run_state_with_meta(vmx_path, &empty, meta.as_ref())
 }
 
 fn sort_scanned_vms(list: &mut [ScannedVm]) {
@@ -1187,6 +1199,47 @@ impl VmPowerAction {
             VmPowerAction::ShutdownSoft | VmPowerAction::PowerOffHard => VmRunState::Stopped,
         }
     }
+
+    /// 挂起/关机/断电/重启前是否应先断开连向该虚拟机的 RDP 会话，杜绝 0x204 断连弹窗
+    pub fn should_disconnect_rdp_first(self) -> bool {
+        matches!(
+            self,
+            VmPowerAction::Suspend
+                | VmPowerAction::ShutdownSoft
+                | VmPowerAction::PowerOffHard
+                | VmPowerAction::Restart
+        )
+    }
+}
+
+/// 在执行挂起/关机/断电/重启前精准断开宿主机连向该虚拟机 RDP 端点的 `mstsc.exe`：
+/// 优先实时探测当前 Guest IP（防 DHCP 换 IP 后误断另一台虚拟机或断不开自身）；
+/// 若实时查询未就绪再回退缓存 IP，并校验不与其他运行中虚拟机共享同端点防误杀。
+pub fn disconnect_rdp_before_power(
+    custom_vmrun: &str,
+    vmx_path: &str,
+    cached_last_ip: &str,
+    rdp_port: u16,
+    peer_running_endpoints: &[(String, u16)],
+    action: VmPowerAction,
+) -> usize {
+    if !action.should_disconnect_rdp_first() {
+        return 0;
+    }
+    if let Some(live_ip) = query_live_guest_ip_fast(custom_vmrun, vmx_path) {
+        return win_api::disconnect_mstsc_sessions_for_endpoint(&live_ip, rdp_port);
+    }
+    let fallback = cached_last_ip.trim();
+    if fallback.is_empty() {
+        return 0;
+    }
+    let conflicts_with_peer = peer_running_endpoints
+        .iter()
+        .any(|(pip, pport)| *pport == rdp_port && pip.trim().eq_ignore_ascii_case(fallback));
+    if conflicts_with_peer {
+        return 0;
+    }
+    win_api::disconnect_mstsc_sessions_for_endpoint(fallback, rdp_port)
 }
 
 /// 快速开关/挂起/重启 VMware 虚拟机（带超时与 Workstation/Player 自适配）
@@ -1406,14 +1459,76 @@ fn parse_vmrun_list_output(stdout: &str) -> HashSet<String> {
     set
 }
 
-fn list_running_vmx(vmrun: &str, drv: &str) -> HashSet<String> {
+fn list_running_vmx_checked(vmrun: &str, drv: &str, timeout: Duration) -> Option<HashSet<String>> {
     let mut cmd = vmrun_base_cmd(vmrun, drv);
     cmd.arg("list");
-    if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(10)) {
-        parse_vmrun_list_output(&stdout)
-    } else {
-        HashSet::new()
+    match run_cmd_with_timeout(&mut cmd, timeout) {
+        Ok((true, stdout, _)) => Some(parse_vmrun_list_output(&stdout)),
+        _ => None,
     }
+}
+
+fn list_running_vmx(vmrun: &str, drv: &str) -> HashSet<String> {
+    list_running_vmx_checked(vmrun, drv, Duration::from_secs(10)).unwrap_or_default()
+}
+
+/// 返回当前所有正在运行的 VMX 规范化路径集合（未检测到 vmrun 或执行失败/超时返回 None，绝不误判为全关机）
+pub fn list_running_vmx_keys(custom_vmrun: &str) -> Option<HashSet<String>> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    list_running_vmx_checked(&vmrun, drv, Duration::from_secs(5))
+}
+
+/// 轻量短超时快查一组已知虚拟机的实时运行态（仅 `vmrun list` + 本地 `.vmx` 休眠标记，不查 IP；超时返回 None 自动兜底）
+pub fn refresh_vm_states_fast(
+    custom_vmrun: &str,
+    vmx_paths: &[String],
+    timeout: Duration,
+) -> Option<HashMap<String, VmRunState>> {
+    if vmx_paths.is_empty() {
+        return Some(HashMap::new());
+    }
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    let running = list_running_vmx_checked(&vmrun, drv, timeout)?;
+    let mut states = HashMap::with_capacity(vmx_paths.len());
+    for vmx in vmx_paths {
+        let key = normalize_vmx_key(vmx);
+        let st = if !Path::new(vmx).exists() {
+            VmRunState::Missing
+        } else if running.contains(&key) {
+            VmRunState::Running
+        } else {
+            let meta = read_vmx_meta(vmx);
+            detect_vm_run_state_with_meta(vmx, &running, meta.as_ref())
+        };
+        states.insert(key, st);
+    }
+    Some(states)
+}
+
+/// 实时查询单台运行中虚拟机的 Guest IP（用于托盘隐身或 DHCP 变更时核实最新 IP）
+pub fn query_live_guest_ip(custom_vmrun: &str, vmx_path: &str) -> Option<String> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    query_guest_ip_with_macs(&vmrun, drv, vmx_path, None)
+}
+
+/// 短超时快速查询单台运行中虚拟机的实时 Guest IP（仅 2 秒超时 getGuestIPAddress，用于电源断连防 IP 漂移误杀）
+pub fn query_live_guest_ip_fast(custom_vmrun: &str, vmx_path: &str) -> Option<String> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    let mut cmd = vmrun_base_cmd(&vmrun, drv);
+    cmd.args(["getGuestIPAddress", vmx_path]);
+    if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(2)) {
+        let ip = stdout.trim();
+        if is_usable_guest_ipv4(ip) {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+/// 实时核实单台虚拟机当前是否处于运行状态（未找到 vmrun 或命令超时返回 None，绝不误判为关机）
+pub fn is_vm_currently_running(custom_vmrun: &str, vmx_path: &str) -> Option<bool> {
+    let running = list_running_vmx_keys(custom_vmrun)?;
+    Some(running.contains(&normalize_vmx_key(vmx_path)))
 }
 
 /// 判断是否为有效的可直连客户机 IPv4（排除回环、APIPA 169.254.x.x、组播与全零地址）

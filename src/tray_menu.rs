@@ -7,12 +7,14 @@ use crate::win_api::ffi::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, FillRect, GetClientRect, GetDC, GetMessageW,
     GetModuleHandleW, MsgW, PointW, PostQuitMessage, RectW, RegisterClassExW, ReleaseDC,
     ShowWindow, TranslateMessage, WndClassExW, DWMWA_BORDER_COLOR, SW_SHOW, WM_CANCELMODE,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY_FORCE_EXIT, WM_TRAY_SHUTDOWN,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use eframe::egui::Color32;
+use image::imageops::FilterType;
 use std::ffi::{c_void, OsStr};
 use std::ptr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
@@ -48,6 +50,7 @@ const TME_LEAVE: u32 = 0x0000_0002;
 const WHEEL_DELTA: i32 = 120;
 
 const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
 const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
@@ -58,6 +61,7 @@ const TRANSPARENT: i32 = 1;
 const LOGPIXELSY: i32 = 90;
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
+const FW_BOLD: i32 = 700;
 const DEFAULT_CHARSET: u32 = 1;
 const OUT_DEFAULT_PRECIS: u32 = 0;
 const CLIP_DEFAULT_PRECIS: u32 = 0;
@@ -65,13 +69,18 @@ const CLEARTYPE_QUALITY: u32 = 5;
 const DEFAULT_PITCH: u32 = 0;
 const PS_SOLID: i32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
 
 const POPUP_CLASS_NAME: &str = "VmraDarkTrayPopupMenuClass";
-const MIN_POPUP_LOGICAL_W: f32 = 166.0;
-const MAX_POPUP_LOGICAL_W: f32 = 236.0;
+const MIN_POPUP_LOGICAL_W: f32 = 174.0;
+const MAX_POPUP_LOGICAL_W: f32 = 254.0;
 const ITEM_LOGICAL_H: f32 = 29.0;
 const SEP_LOGICAL_H: f32 = 9.0;
 const PAD_Y_LOGICAL: f32 = 5.0;
+const MENU_ICON_LOGICAL_SIZE: f32 = 16.0;
 
 #[inline]
 fn color32_ref(c: Color32) -> u32 {
@@ -109,6 +118,55 @@ struct TrackMouseEventW {
     dw_flags: u32,
     hwnd_track: *mut c_void,
     dw_hover_time: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[link(name = "msimg32")]
+extern "system" {
+    fn AlphaBlend(
+        hdc_dest: *mut c_void,
+        xorigin_dest: i32,
+        yorigin_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: *mut c_void,
+        xorigin_src: i32,
+        yorigin_src: i32,
+        w_src: i32,
+        h_src: i32,
+        ftn: BlendFunction,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -155,6 +213,14 @@ extern "system" {
     fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
     fn DeleteDC(hdc: *mut c_void) -> i32;
     fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
     fn BitBlt(
         hdc: *mut c_void,
         x: i32,
@@ -192,12 +258,69 @@ extern "system" {
     fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventW) -> i32;
 }
 
+/// 预乘 32bpp BGRA 托盘菜单应用图标像素缓冲（按需从缓存 PNG 解码并复用于后续右键弹出）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrayIconBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub premul_bgra: Vec<u8>,
+}
+
+/// 托盘菜单项左侧应用图标（真实应用图标或统一风格的圆角首字母占位徽标）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrayMenuIcon {
+    Bitmap(Arc<TrayIconBitmap>),
+    Placeholder(String),
+}
+
+/// 将本地缓存的应用 PNG 图标解码并缩放至 <=32px 预乘 BGRA，供 GDI `AlphaBlend` 抗锯齿渲染
+pub(crate) fn decode_png_to_tray_icon(png_bytes: &[u8]) -> Option<Arc<TrayIconBitmap>> {
+    let img = image::load_from_memory(png_bytes).ok()?;
+    let rgba = if img.width() > 32 || img.height() > 32 {
+        img.resize_exact(32, 32, FilterType::Lanczos3).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let raw = rgba.as_raw();
+    let mut premul_bgra = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
+        let a = px[3] as u32;
+        let b = ((px[2] as u32 * a) + 127) / 255;
+        let g = ((px[1] as u32 * a) + 127) / 255;
+        let r = ((px[0] as u32 * a) + 127) / 255;
+        premul_bgra.push(b as u8);
+        premul_bgra.push(g as u8);
+        premul_bgra.push(r as u8);
+        premul_bgra.push(px[3]);
+    }
+    Some(Arc::new(TrayIconBitmap {
+        width: w,
+        height: h,
+        premul_bgra,
+    }))
+}
+
+/// 为无本地图标的应用提取 1 位首字符作为极简圆角占位徽标
+pub(crate) fn placeholder_icon_label(app_name: &str) -> String {
+    app_name
+        .trim()
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "A".into())
+}
+
 /// 平台无关的托盘菜单项模型（解耦业务树与深色自绘弹窗）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TrayMenuItem {
     Action {
         id: u32,
         label: String,
+        icon: Option<TrayMenuIcon>,
         starred: bool,
         enabled: bool,
         is_default: bool,
@@ -312,6 +435,7 @@ struct DarkThemeGdi {
     scale: f32,
     font_regular: *mut c_void,
     font_bold: *mut c_void,
+    font_badge: *mut c_void,
     bg_brush: *mut c_void,
     border_brush: *mut c_void,
     border_pen: *mut c_void,
@@ -319,6 +443,8 @@ struct DarkThemeGdi {
     hover_pen: *mut c_void,
     danger_hover_brush: *mut c_void,
     danger_hover_pen: *mut c_void,
+    placeholder_brush: *mut c_void,
+    placeholder_pen: *mut c_void,
     sep_brush: *mut c_void,
     scroll_thumb_brush: *mut c_void,
     scroll_thumb_pen: *mut c_void,
@@ -344,15 +470,16 @@ impl DarkThemeGdi {
         };
         let scale = (dpi_y as f32 / 96.0).clamp(1.0, 2.5);
         let font_px = -(13.5 * scale).round() as i32;
+        let badge_font_px = -(9.5 * scale).round() as i32;
         let face_name = if i18n::is_en() {
             "Segoe UI"
         } else {
             "Microsoft YaHei UI"
         };
         let face_w = win_api::to_wide_null(OsStr::new(face_name));
-        let mk_font = |weight: i32| {
+        let mk_font = |h: i32, weight: i32| {
             CreateFontW(
-                font_px,
+                h,
                 0,
                 0,
                 0,
@@ -371,6 +498,8 @@ impl DarkThemeGdi {
         let hover_col = color32_ref(CmdPalette::SURFACE_HOVER);
         let danger_hover_col = color32_ref(CmdPalette::RED_SOFT);
         let border_col = color32_ref(CmdPalette::BORDER_STRONG);
+        let placeholder_bg = win_api::rgb_to_colorref(42, 49, 78);
+        let placeholder_bd = color32_ref(CmdPalette::ACCENT);
         let thumb_col = color32_ref(CmdPalette::TEXT_3);
         let green_col = color32_ref(CmdPalette::GREEN);
         let amber_col = color32_ref(CmdPalette::AMBER);
@@ -379,8 +508,9 @@ impl DarkThemeGdi {
 
         Self {
             scale,
-            font_regular: mk_font(FW_NORMAL),
-            font_bold: mk_font(FW_SEMIBOLD),
+            font_regular: mk_font(font_px, FW_NORMAL),
+            font_bold: mk_font(font_px, FW_SEMIBOLD),
+            font_badge: mk_font(badge_font_px, FW_BOLD),
             bg_brush: CreateSolidBrush(color32_ref(CmdPalette::SURFACE)),
             border_brush: CreateSolidBrush(border_col),
             border_pen: CreatePen(PS_SOLID, 1, border_col),
@@ -388,6 +518,8 @@ impl DarkThemeGdi {
             hover_pen: CreatePen(PS_SOLID, 1, hover_col),
             danger_hover_brush: CreateSolidBrush(danger_hover_col),
             danger_hover_pen: CreatePen(PS_SOLID, 1, danger_hover_col),
+            placeholder_brush: CreateSolidBrush(placeholder_bg),
+            placeholder_pen: CreatePen(PS_SOLID, 1, placeholder_bd),
             sep_brush: CreateSolidBrush(color32_ref(CmdPalette::BORDER)),
             scroll_thumb_brush: CreateSolidBrush(thumb_col),
             scroll_thumb_pen: CreatePen(PS_SOLID, 1, thumb_col),
@@ -412,6 +544,7 @@ impl Drop for DarkThemeGdi {
         let handles = [
             self.font_regular,
             self.font_bold,
+            self.font_badge,
             self.bg_brush,
             self.border_brush,
             self.border_pen,
@@ -419,6 +552,8 @@ impl Drop for DarkThemeGdi {
             self.hover_pen,
             self.danger_hover_brush,
             self.danger_hover_pen,
+            self.placeholder_brush,
+            self.placeholder_pen,
             self.sep_brush,
             self.scroll_thumb_brush,
             self.scroll_thumb_pen,
@@ -447,6 +582,7 @@ enum FlatEntryKind {
     Action {
         id: u32,
         label: String,
+        icon: Option<TrayMenuIcon>,
         starred: bool,
         enabled: bool,
         is_default: bool,
@@ -759,13 +895,22 @@ fn convert_flat_kind(item: &TrayMenuItem) -> Option<FlatEntryKind> {
         TrayMenuItem::Action {
             id,
             label,
+            icon,
             starred,
             enabled,
             is_default,
             danger,
         } => Some(FlatEntryKind::Action {
             id: *id,
-            label: format_tray_menu_label(label, if *starred { 26 } else { 28 }),
+            label: format_tray_menu_label(
+                label,
+                if icon.is_some() {
+                    if *starred { 24 } else { 26 }
+                } else {
+                    28
+                },
+            ),
+            icon: icon.clone(),
             starred: *starred,
             enabled: *enabled,
             is_default: *is_default,
@@ -797,6 +942,7 @@ unsafe fn measure_entry_width(
         FlatEntryKind::Separator => 0,
         FlatEntryKind::Action {
             label,
+            icon,
             starred,
             is_default,
             ..
@@ -807,12 +953,9 @@ unsafe fn measure_entry_width(
                 theme.font_regular
             };
             let tw = measure_wide_text_width(hdc, font, label);
-            let extra = if *starred {
-                theme.px(44.0)
-            } else {
-                theme.px(28.0)
-            };
-            tw + extra + sb_pad
+            let icon_extra = if icon.is_some() { theme.px(24.0) } else { 0 };
+            let star_extra = if *starred { theme.px(16.0) } else { 0 };
+            tw + theme.px(28.0) + icon_extra + star_extra + sb_pad
         }
         FlatEntryKind::SubMenu {
             label,
@@ -821,7 +964,7 @@ unsafe fn measure_entry_width(
         } => {
             let tw = measure_wide_text_width(hdc, theme.font_regular, label);
             let sw = measure_wide_text_width(hdc, theme.font_regular, status_label);
-            tw + sw + theme.px(60.0) + sb_pad
+            tw + sw + theme.px(66.0) + sb_pad
         }
     }
 }
@@ -931,6 +1074,115 @@ unsafe fn build_popup_panel(
     })
 }
 
+unsafe fn paint_menu_icon(
+    hdc: *mut c_void,
+    theme: &DarkThemeGdi,
+    icon: &TrayMenuIcon,
+    left: i32,
+    top: i32,
+    size: i32,
+) {
+    match icon {
+        TrayMenuIcon::Bitmap(bmp) => {
+            let Some(expected_bytes) = (bmp.width as usize)
+                .checked_mul(bmp.height as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return;
+            };
+            if expected_bytes == 0 || bmp.premul_bgra.len() < expected_bytes {
+                return;
+            }
+            let bmi = BitmapInfo {
+                header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: bmp.width as i32,
+                    bi_height: -(bmp.height as i32), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mut bits_ptr: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(
+                hdc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                ptr::null_mut(),
+                0,
+            );
+            if dib.is_null() || bits_ptr.is_null() {
+                if !dib.is_null() {
+                    let _ = DeleteObject(dib);
+                }
+                return;
+            }
+            ptr::copy_nonoverlapping(
+                bmp.premul_bgra.as_ptr(),
+                bits_ptr as *mut u8,
+                expected_bytes,
+            );
+            let src_dc = CreateCompatibleDC(hdc);
+            if !src_dc.is_null() {
+                let old_bmp = SelectObject(src_dc, dib);
+                let bf = BlendFunction {
+                    blend_op: AC_SRC_OVER,
+                    blend_flags: 0,
+                    source_constant_alpha: 255,
+                    alpha_format: AC_SRC_ALPHA,
+                };
+                let _ = AlphaBlend(
+                    hdc,
+                    left,
+                    top,
+                    size,
+                    size,
+                    src_dc,
+                    0,
+                    0,
+                    bmp.width as i32,
+                    bmp.height as i32,
+                    bf,
+                );
+                SelectObject(src_dc, old_bmp);
+                let _ = DeleteDC(src_dc);
+            }
+            let _ = DeleteObject(dib);
+        }
+        TrayMenuIcon::Placeholder(ch) => {
+            let old_br = SelectObject(hdc, theme.placeholder_brush);
+            let old_pen = SelectObject(hdc, theme.placeholder_pen);
+            let rad = theme.px(4.0).max(3);
+            let _ = RoundRect(hdc, left, top, left + size, top + size, rad, rad);
+            SelectObject(hdc, old_br);
+            SelectObject(hdc, old_pen);
+
+            let old_f = SelectObject(hdc, theme.font_badge);
+            let _ = SetTextColor(hdc, color32_ref(CmdPalette::TEXT_1));
+            let mut badge_rc = RectW {
+                left,
+                top,
+                right: left + size,
+                bottom: top + size,
+            };
+            draw_wide_text(
+                hdc,
+                ch,
+                &mut badge_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_f);
+        }
+    }
+}
+
 unsafe fn paint_entry(
     hdc: *mut c_void,
     theme: &DarkThemeGdi,
@@ -953,6 +1205,7 @@ unsafe fn paint_entry(
         }
         FlatEntryKind::Action {
             label,
+            icon,
             starred,
             enabled,
             is_default,
@@ -988,10 +1241,21 @@ unsafe fn paint_entry(
             } else {
                 theme.font_regular
             };
-            let old_font = SelectObject(hdc, font);
 
             let mut text_left = rc.left + theme.px(12.0);
+            let mut text_right = right_edge - theme.px(12.0);
+            if let Some(ic) = icon {
+                let icon_sz = theme.px(MENU_ICON_LOGICAL_SIZE).max(16);
+                let icon_left = rc.left + theme.px(11.0);
+                let icon_top = rc.top + (rc.height() - icon_sz) / 2;
+                paint_menu_icon(hdc, theme, ic, icon_left, icon_top, icon_sz);
+                text_left = icon_left + icon_sz + theme.px(8.0);
+            }
+
+            let old_font = SelectObject(hdc, font);
+
             if *starred {
+                let star_w = theme.px(14.0);
                 let _ = SetTextColor(
                     hdc,
                     color32_ref(if *enabled {
@@ -1001,18 +1265,18 @@ unsafe fn paint_entry(
                     }),
                 );
                 let mut star_rc = RectW {
-                    left: text_left,
+                    left: text_right - star_w,
                     top: rc.top,
-                    right: text_left + theme.px(16.0),
+                    right: text_right,
                     bottom: rc.bottom,
                 };
                 draw_wide_text(
                     hdc,
                     "★",
                     &mut star_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                text_left += theme.px(16.0);
+                text_right -= star_w + theme.px(4.0);
             }
 
             let fg = if !*enabled {
@@ -1028,7 +1292,7 @@ unsafe fn paint_entry(
             let mut text_rc = RectW {
                 left: text_left,
                 top: rc.top,
-                right: right_edge - theme.px(12.0),
+                right: text_right.max(text_left),
                 bottom: rc.bottom,
             };
             draw_wide_text(
@@ -1585,8 +1849,12 @@ pub(crate) unsafe fn show_dark_popup_menu(
             }
             break;
         }
-        // 托盘收到退出或销毁指令时立即中止模态菜单循环，防止阻塞主程序关闭
-        if msg.hwnd == owner_hwnd && (msg.message == WM_TRAY_SHUTDOWN || msg.message == WM_DESTROY)
+        // 托盘收到退出、热替换接管或销毁指令时立即中止模态菜单循环，防止阻塞主程序关闭
+        if msg.hwnd == owner_hwnd
+            && matches!(
+                msg.message,
+                WM_TRAY_SHUTDOWN | WM_TRAY_FORCE_EXIT | WM_DESTROY
+            )
         {
             session.running = false;
             TranslateMessage(&msg);
@@ -1647,7 +1915,30 @@ mod tests {
             assert_eq!(std::mem::size_of::<MonitorInfoW>(), 40);
             assert_eq!(std::mem::size_of::<TrackMouseEventW>(), 24);
             assert_eq!(std::mem::size_of::<PaintStructW>(), 72);
+            assert_eq!(std::mem::size_of::<BitmapInfoHeader>(), 40);
+            assert_eq!(std::mem::size_of::<BitmapInfo>(), 44);
+            assert_eq!(std::mem::size_of::<BlendFunction>(), 4);
         }
+        assert_eq!(placeholder_icon_label("  qq "), "Q");
+        assert_eq!(placeholder_icon_label("记事本"), "记");
+        assert_eq!(placeholder_icon_label(""), "A");
+
+        // 校验 PNG 解码为 32bpp 预乘 BGRA 与大尺寸自动缩放至 32×32
+        let mut rgba = image::RgbaImage::new(48, 48);
+        for p in rgba.pixels_mut() {
+            *p = image::Rgba([200, 100, 50, 128]);
+        }
+        let mut png_buf = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .expect("编码测试 PNG 失败");
+        let bmp = decode_png_to_tray_icon(&png_buf).expect("解码托盘菜单图标应成功");
+        assert_eq!((bmp.width, bmp.height), (32, 32));
+        assert_eq!(bmp.premul_bgra.len(), 32 * 32 * 4);
+        // 预乘 Alpha 检查：alpha = 128，B 通道约 50*128/255 ≈ 25，R 通道约 200*128/255 ≈ 100
+        assert!((bmp.premul_bgra[0] as i32 - 25).abs() <= 2);
+        assert!((bmp.premul_bgra[2] as i32 - 100).abs() <= 2);
+        assert_eq!(bmp.premul_bgra[3], 128);
     }
 
     #[test]

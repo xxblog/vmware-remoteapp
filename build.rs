@@ -18,7 +18,7 @@ fn main() {
     };
 
     // 统一生成 32x32 矢量超采样窗口图标原始 RGBA，供 icons.rs 通过 include_bytes! 直接读取
-    let window_rgba = render_command_icon_rgba(32);
+    let window_rgba = render_command_icon_rgba(32, false);
     let rgba_path = out_dir.join("vmra_window_icon_32.rgba");
     if let Err(e) = fs::write(&rgba_path, &window_rgba) {
         println!("cargo:warning=写入窗口图标像素文件失败: {}", e);
@@ -29,17 +29,27 @@ fn main() {
     }
 
     let ico_path = out_dir.join("vmra_app.ico");
+    let ico_running_path = out_dir.join("vmra_app_running.ico");
     let rc_path = out_dir.join("vmra_app.rc");
     let res_path = out_dir.join("vmra_app.res");
 
-    let ico_bytes = build_multi_res_ico(&[16, 32, 48, 64, 128], &window_rgba);
+    // 覆盖 Windows 100%~200% DPI 常见托盘/窗口/快捷方式尺寸（含 20px 与 24px 托盘原生帧）
+    let icon_sizes = &[16, 20, 24, 32, 48, 64, 128];
+    let ico_bytes = build_multi_res_ico(icon_sizes, Some(&window_rgba), false);
     if let Err(e) = fs::write(&ico_path, &ico_bytes) {
         println!("cargo:warning=写入应用图标 .ico 失败: {}", e);
         return;
     }
 
+    // 资源 ID = 2：带右下角绿色播放三角 ▶ 角标的「虚拟机运行中」托盘图标
+    let ico_running_bytes = build_multi_res_ico(&[16, 20, 24, 32, 48, 64], None, true);
+    if let Err(e) = fs::write(&ico_running_path, &ico_running_bytes) {
+        println!("cargo:warning=写入运行态托盘图标 .ico 失败: {}", e);
+        return;
+    }
+
     // 在 OUT_DIR 下使用纯 ASCII 相对文件名执行 rc.exe，避免含非 ASCII 路径导致资源编译器失败
-    let rc_content = "1 ICON \"vmra_app.ico\"\r\n";
+    let rc_content = "1 ICON \"vmra_app.ico\"\r\n2 ICON \"vmra_app_running.ico\"\r\n";
     if let Err(e) = fs::write(&rc_path, rc_content) {
         println!("cargo:warning=写入资源脚本 .rc 失败: {}", e);
         return;
@@ -139,13 +149,22 @@ fn locate_rc_exe() -> Option<PathBuf> {
 }
 
 /// 生成标准 Windows 多帧 32bpp DIB ICO（全版本 Win7~Win11 原生兼容）
-fn build_multi_res_ico(sizes: &[u32], cached_32_rgba: &[u8]) -> Vec<u8> {
+fn build_multi_res_ico(
+    sizes: &[u32],
+    cached_32_rgba: Option<&[u8]>,
+    running_badge: bool,
+) -> Vec<u8> {
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
     for &sz in sizes {
         let payload = if sz == 32 {
-            encode_dib_frame(sz, cached_32_rgba)
+            if let Some(cached) = cached_32_rgba {
+                encode_dib_frame(sz, cached)
+            } else {
+                let rgba = render_command_icon_rgba(sz, running_badge);
+                encode_dib_frame(sz, &rgba)
+            }
         } else {
-            let rgba = render_command_icon_rgba(sz);
+            let rgba = render_command_icon_rgba(sz, running_badge);
             encode_dib_frame(sz, &rgba)
         };
         frames.push((sz, payload));
@@ -231,8 +250,8 @@ fn encode_dib_frame(size: u32, rgba: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// 4×4 超采样矢量渲染 Command 曜石电光双窗品牌图标（任意分辨率均细腻抗锯齿）
-fn render_command_icon_rgba(size: u32) -> Vec<u8> {
+/// 4×4 超采样矢量渲染 Command 曜石电光双窗品牌图标（可选右下角绿色播放三角 ▶ 运行角标）
+fn render_command_icon_rgba(size: u32, running_badge: bool) -> Vec<u8> {
     let n = size as usize;
     let mut out = vec![0u8; n * n * 4];
     let samples = 4usize;
@@ -249,7 +268,7 @@ fn render_command_icon_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..samples {
                     let u = (x as f32 + (sx as f32 + 0.5) / samples as f32) / n as f32;
                     let v = (y as f32 + (sy as f32 + 0.5) / samples as f32) / n as f32;
-                    let [r, g, b, a] = sample_command_icon(u, v);
+                    let [r, g, b, a] = sample_command_icon(u, v, running_badge);
                     acc_r += r * a;
                     acc_g += g * a;
                     acc_b += b * a;
@@ -282,6 +301,37 @@ fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32)
     out_d + in_d - r
 }
 
+/// 精确 2D 三角形有向距离场（内部 <= 0，外部 > 0，用于 4×4 超采样右下角绿色播放三角 ▶）
+fn sdf_triangle(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
+    let e0 = (p1.0 - p0.0, p1.1 - p0.1);
+    let e1 = (p2.0 - p1.0, p2.1 - p1.1);
+    let e2 = (p0.0 - p2.0, p0.1 - p2.1);
+    let v0 = (px - p0.0, py - p0.1);
+    let v1 = (px - p1.0, py - p1.1);
+    let v2 = (px - p2.0, py - p2.1);
+
+    let dot = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
+    let clamp01 = |t: f32| t.clamp(0.0, 1.0);
+
+    let t0 = clamp01(dot(v0, e0) / dot(e0, e0));
+    let pq0 = (v0.0 - e0.0 * t0, v0.1 - e0.1 * t0);
+    let t1 = clamp01(dot(v1, e1) / dot(e1, e1));
+    let pq1 = (v1.0 - e1.0 * t1, v1.1 - e1.1 * t1);
+    let t2 = clamp01(dot(v2, e2) / dot(e2, e2));
+    let pq2 = (v2.0 - e2.0 * t2, v2.1 - e2.1 * t2);
+
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d_sq = dot(pq0, pq0).min(dot(pq1, pq1)).min(dot(pq2, pq2));
+    let side = (s * (v0.0 * e0.1 - v0.1 * e0.0))
+        .min(s * (v1.0 * e1.1 - v1.1 * e1.0))
+        .min(s * (v2.0 * e2.1 - v2.1 * e2.0));
+    if side >= 0.0 {
+        -d_sq.sqrt()
+    } else {
+        d_sq.sqrt()
+    }
+}
+
 fn blend_over(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     let sa = src[3];
     let da = dst[3];
@@ -297,45 +347,62 @@ fn blend_over(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn sample_command_icon(u: f32, v: f32) -> [f32; 4] {
+fn sample_command_icon(u: f32, v: f32, running_badge: bool) -> [f32; 4] {
     // 1. 曜石圆角底盘
     let d_bg = sdf_rounded_box(u, v, 0.5, 0.5, 0.44, 0.44, 0.16);
-    if d_bg > 0.0 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
+    let mut col = if d_bg <= 0.0 {
+        // 微妙纵深冷蓝渐变底
+        let grad = (u * 0.35 + v * 0.65).clamp(0.0, 1.0);
+        let mut c = [
+            14.0 + grad * 10.0,
+            17.0 + grad * 12.0,
+            27.0 + grad * 18.0,
+            1.0,
+        ];
 
-    // 微妙纵深冷蓝渐变底
-    let grad = (u * 0.35 + v * 0.65).clamp(0.0, 1.0);
-    let mut col = [
-        14.0 + grad * 10.0,
-        17.0 + grad * 12.0,
-        27.0 + grad * 18.0,
-        1.0,
-    ];
-
-    // 细腻紫蓝外描边
-    if d_bg > -0.042 {
-        col = blend_over(col, [86.0, 99.0, 168.0, 0.92]);
-    }
-
-    // 2. 后窗（电光靛紫 #6E7BF2，左上偏移）
-    let d_back = sdf_rounded_box(u, v, 0.41, 0.41, 0.21, 0.21, 0.055);
-    if d_back <= 0.0 {
-        if d_back > -0.055 {
-            col = blend_over(col, [110.0, 123.0, 242.0, 1.0]);
-        } else {
-            col = blend_over(col, [110.0, 123.0, 242.0, 0.16]);
+        // 细腻紫蓝外描边
+        if d_bg > -0.042 {
+            c = blend_over(c, [86.0, 99.0, 168.0, 0.92]);
         }
-    }
 
-    // 3. 前窗（翡翠直通绿 #34D399，右下偏移，带深色内底遮挡后窗交叉线更利落）
-    let d_front = sdf_rounded_box(u, v, 0.59, 0.59, 0.21, 0.21, 0.055);
-    if d_front <= 0.0 {
-        if d_front > -0.055 {
-            col = blend_over(col, [52.0, 211.0, 153.0, 1.0]);
-        } else {
-            col = blend_over(col, [15.0, 23.0, 32.0, 0.92]);
-            col = blend_over(col, [52.0, 211.0, 153.0, 0.18]);
+        // 2. 后窗（电光靛紫 #6E7BF2，左上偏移）
+        let d_back = sdf_rounded_box(u, v, 0.41, 0.41, 0.21, 0.21, 0.055);
+        if d_back <= 0.0 {
+            if d_back > -0.055 {
+                c = blend_over(c, [110.0, 123.0, 242.0, 1.0]);
+            } else {
+                c = blend_over(c, [110.0, 123.0, 242.0, 0.16]);
+            }
+        }
+
+        // 3. 前窗（翡翠直通绿 #34D399，右下偏移，带深色内底遮挡后窗交叉线更利落）
+        let d_front = sdf_rounded_box(u, v, 0.59, 0.59, 0.21, 0.21, 0.055);
+        if d_front <= 0.0 {
+            if d_front > -0.055 {
+                c = blend_over(c, [52.0, 211.0, 153.0, 1.0]);
+            } else {
+                c = blend_over(c, [15.0, 23.0, 32.0, 0.92]);
+                c = blend_over(c, [52.0, 211.0, 153.0, 0.18]);
+            }
+        }
+        c
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+
+    // 4. 运行中托盘角标：右下角带完整 360° 深色隔离描边的鲜亮绿色播放三角 ▶（整体严格留在 [0,1] 画布内不被裁切）
+    if running_badge {
+        let d_tri = sdf_triangle(u, v, (0.48, 0.44), (0.48, 0.92), (0.92, 0.68));
+        if d_tri <= 0.062 {
+            col = blend_over(col, [10.0, 13.0, 20.0, 0.98]);
+        }
+        if d_tri <= 0.0 {
+            // 顶部微亮 (#4ADE80) -> 底部饱满翠绿 (#22C55E)，在暗/浅色任务栏上均有极高对比度
+            let t = ((v - 0.44) / 0.48).clamp(0.0, 1.0);
+            let r = 74.0 - t * 40.0;
+            let g = 222.0 - t * 25.0;
+            let b = 128.0 - t * 34.0;
+            col = blend_over(col, [r, g, b, 1.0]);
         }
     }
 

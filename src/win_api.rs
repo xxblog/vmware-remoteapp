@@ -1,6 +1,7 @@
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr};
+use std::net::Ipv4Addr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -22,11 +23,13 @@ pub(crate) mod ffi {
 
     pub(crate) const WM_DESTROY: u32 = 0x0002;
     pub(crate) const WM_CANCELMODE: u32 = 0x001F;
+    pub(crate) const WM_TIMER: u32 = 0x0113;
     pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
     pub(crate) const WM_RBUTTONUP: u32 = 0x0205;
     pub(crate) const WM_APP: u32 = 0x8000;
     pub(crate) const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
     pub(crate) const WM_TRAY_FORCE_EXIT: u32 = WM_APP + 4;
+    pub(crate) const WM_TRAY_REFRESH_ICON: u32 = WM_APP + 5;
 
     pub(crate) const WS_POPUP: u32 = 0x8000_0000;
     pub(crate) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -382,12 +385,69 @@ extern "system" {
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn GetActiveWindow() -> *mut c_void;
+    fn EnumWindows(
+        enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
+    fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetExtendedTcpTable(
+        p_tcp_table: *mut c_void,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRowOwnerPid {
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+    dw_owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn QueryFullProcessImageNameW(
+        h_process: *mut c_void,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
     fn GetLocalTime(lp_system_time: *mut SystemTimeW);
     fn GetUserDefaultUILanguage() -> u16;
     fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
@@ -1411,6 +1471,277 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to open Explorer: {}", e))
 }
 
+/// 将 Win32 `MIB_TCPROW_OWNER_PID` 中的网络字节序 IPv4 地址与端口字段解码为标准 `(Ipv4Addr, u16)`
+fn decode_tcp_remote_endpoint(raw_addr: u32, raw_port: u32) -> (Ipv4Addr, u16) {
+    let ip = Ipv4Addr::from(raw_addr.to_ne_bytes());
+    let port = u16::from_be((raw_port & 0xFFFF) as u16);
+    (ip, port)
+}
+
+/// 查询宿主机当前所有 IPv4 TCP 非监听连接行 `(state, remote_ip, remote_port, owning_pid)`
+/// 注意：`TCP_TABLE_OWNER_PID_CONNECTIONS = 4`（0 是 LISTENER，切勿混淆！）
+/// 对 `ERROR_INSUFFICIENT_BUFFER` 做最多 3 次自动重试，API 失败时返回 `None` 避免误判无连接
+fn list_ipv4_tcp_connections_with_pid() -> Option<Vec<(u32, Ipv4Addr, u16, u32)>> {
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut buf_size: u32 = 0;
+    unsafe {
+        let r0 = GetExtendedTcpTable(
+            ptr::null_mut(),
+            &mut buf_size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        );
+        if r0 != ERROR_INSUFFICIENT_BUFFER && r0 != 0 {
+            return None;
+        }
+        if buf_size < 4 {
+            return Some(Vec::new());
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut ok = false;
+        for _ in 0..3 {
+            let alloc_len = buf_size.saturating_add(4096) as usize;
+            buf.resize(alloc_len, 0);
+            buf_size = alloc_len as u32;
+            let r1 = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut c_void,
+                &mut buf_size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            );
+            if r1 == 0 {
+                ok = true;
+                break;
+            }
+            if r1 != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+        }
+        if !ok || (buf_size as usize) < 4 {
+            return None;
+        }
+
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let max_rows = (buf.len().saturating_sub(4)) / row_size;
+        let rows_n = count.min(max_rows);
+        let mut out = Vec::with_capacity(rows_n);
+        for i in 0..rows_n {
+            let offset = 4 + i * row_size;
+            let row = ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid);
+            let (ip, port) = decode_tcp_remote_endpoint(row.dw_remote_addr, row.dw_remote_port);
+            out.push((row.dw_state, ip, port, row.dw_owning_pid));
+        }
+        Some(out)
+    }
+}
+
+/// 查询宿主机当前所有处于 `ESTABLISHED` 状态的 IPv4 TCP 远端端点（纯 Win32 API，耗时 < 0.2ms，零子进程）
+/// API 调用异常时返回 `None`，供调用方 fail-safe 跳过判定绝不误杀活跃会话
+pub fn list_established_ipv4_remotes() -> Option<HashSet<(Ipv4Addr, u16)>> {
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    Some(
+        list_ipv4_tcp_connections_with_pid()?
+            .into_iter()
+            .filter_map(|(st, ip, port, _)| (st == MIB_TCP_STATE_ESTAB).then_some((ip, port)))
+            .collect(),
+    )
+}
+
+fn process_image_file_name(pid: u32) -> Option<String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+    }
+}
+
+/// 精准断开宿主机上仅连向目标 `(ip, port)` 的 `mstsc.exe` 进程，
+/// 避免虚拟机挂起/关机/断电后 Windows 延迟弹出「RemoteApp 连接已断开 (0x204)」报错窗，
+/// 且绝不误伤连接到其他虚拟机或远程服务器的 `mstsc.exe`
+pub fn disconnect_mstsc_sessions_for_endpoint(ip: &str, port: u16) -> usize {
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let Ok(target_ip) = ip.trim().parse::<Ipv4Addr>() else {
+        return 0;
+    };
+    if port == 0 {
+        return 0;
+    }
+
+    let Some(rows) = list_ipv4_tcp_connections_with_pid() else {
+        return 0;
+    };
+    let mut pids: HashSet<u32> = HashSet::new();
+    for (state, remote_ip, remote_port, pid) in rows {
+        if state != MIB_TCP_STATE_LISTEN
+            && remote_ip == target_ip
+            && remote_port == port
+            && pid != 0
+        {
+            pids.insert(pid);
+        }
+    }
+
+    let mut terminated = 0usize;
+    for pid in pids {
+        let is_mstsc = process_image_file_name(pid)
+            .map(|n| n.eq_ignore_ascii_case("mstsc.exe"))
+            .unwrap_or(false);
+        if !is_mstsc {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                if TerminateProcess(h, 0) != 0 {
+                    let _ = WaitForSingleObject(h, 500);
+                    terminated += 1;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    terminated
+}
+
+fn is_vmware_vmx_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("vmware-vmx.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-debug.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-stats.exe")
+}
+
+/// 纯 Win32 内核进程快照：返回当前所有正在运行的 VMware 虚拟机核心进程 (`vmware-vmx*.exe`) PID 升序列表
+/// 耗时约 0.3ms、零子进程，用于托盘后台自动感知 VMware 开关机变更
+pub fn list_vmware_vmx_pids() -> Vec<u32> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let mut pids = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+            return pids;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let nul = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+                if is_vmware_vmx_exe_name(&name) {
+                    pids.push(entry.th32_process_id);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// 剥离 VMware Workstation / Player 窗口标题后缀（全版本兼容含版本号与 Non-commercial 授权尾标）
+pub fn strip_vmware_window_title_suffix(title: &str) -> Option<&str> {
+    let t = title.trim();
+    let (prefix, suffix) = t.rsplit_once(" - VMware ")?;
+    let suffix_low = suffix.to_ascii_lowercase();
+    if suffix_low.contains("workstation") || suffix_low.contains("player") {
+        let clean = prefix.trim();
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn is_vmware_gui_process(pid: u32) -> bool {
+    process_image_file_name(pid)
+        .map(|name| {
+            name.eq_ignore_ascii_case("vmware.exe") || name.eq_ignore_ascii_case("vmplayer.exe")
+        })
+        .unwrap_or(false)
+}
+
+unsafe extern "system" fn enum_vmware_windows_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let title_len = GetWindowTextLengthW(hwnd);
+    if title_len <= 0 || title_len > 512 {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    if !is_vmware_gui_process(pid) {
+        return 1;
+    }
+    let mut buf = vec![0u16; (title_len as usize) + 1];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if got > 0 {
+        let title = String::from_utf16_lossy(&buf[..got as usize]);
+        let titles = &mut *(lparam as *mut Vec<String>);
+        titles.push(title);
+    }
+    1
+}
+
+/// 枚举宿主机当前所有可见的 VMware Workstation / Player 窗口标题（用于空闲自动回收时防误挂原生控制台会话）
+pub fn list_visible_vmware_window_titles() -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            enum_vmware_windows_proc,
+            (&mut titles as *mut Vec<String>) as isize,
+        );
+    }
+    titles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,6 +1761,63 @@ mod tests {
         assert!(!is_safe_http_url("file:///C:/Windows/notepad.exe"));
         assert!(!is_safe_http_url("calc.exe"));
         assert!(!is_safe_http_url("https://github.com/xx blog"));
+
+        // 校验 TCP 远端 IP/端口解码与 VMware 窗口标题剥离
+        let raw_ip = u32::from_ne_bytes([192, 168, 184, 129]);
+        let raw_port = (3389u16.to_be()) as u32;
+        assert_eq!(
+            decode_tcp_remote_endpoint(raw_ip, raw_port),
+            (Ipv4Addr::new(192, 168, 184, 129), 3389)
+        );
+        assert_eq!(
+            std::mem::size_of::<MibTcpRowOwnerPid>(),
+            24,
+            "MIB_TCPROW_OWNER_PID ABI 尺寸必须为 24 字节"
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<ProcessEntry32W>(),
+            568,
+            "PROCESSENTRY32W x64 ABI 尺寸必须为 568 字节"
+        );
+        assert!(is_vmware_vmx_exe_name("vmware-vmx.exe"));
+        assert!(is_vmware_vmx_exe_name("VMWARE-VMX-DEBUG.EXE"));
+        assert!(!is_vmware_vmx_exe_name("vmware.exe"));
+        let _ = list_vmware_vmx_pids();
+        // 真实回环 TCP 连接实测：确保 GetExtendedTcpTable 确实能抓到 ESTABLISHED 连接与当前进程 PID
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定回环端口失败");
+            let port = listener.local_addr().unwrap().port();
+            let _client =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("连接回环端口失败");
+            let (_server, _) = listener.accept().expect("接受回环连接失败");
+            let active = list_established_ipv4_remotes().expect("查询 TCP 连接表应成功");
+            assert!(
+                active.contains(&(Ipv4Addr::LOCALHOST, port)),
+                "list_established_ipv4_remotes 必须真实检测到活跃回环连接"
+            );
+            // 非 mstsc 进程绝不可被 disconnect_mstsc_sessions_for_endpoint 误杀
+            assert_eq!(disconnect_mstsc_sessions_for_endpoint("127.0.0.1", port), 0);
+        }
+        assert_eq!(
+            strip_vmware_window_title_suffix("Win10-Office - VMware Workstation"),
+            Some("Win10-Office")
+        );
+        assert_eq!(
+            strip_vmware_window_title_suffix("Win10-Office - VMware Workstation 17 Pro"),
+            Some("Win10-Office")
+        );
+        assert_eq!(
+            strip_vmware_window_title_suffix(
+                "Win11 - VMware Workstation 17 Player (Non-commercial use only)"
+            ),
+            Some("Win11")
+        );
+        assert_eq!(
+            strip_vmware_window_title_suffix("Win7 - VMware Player"),
+            Some("Win7")
+        );
+        assert_eq!(strip_vmware_window_title_suffix("VMware Workstation"), None);
 
         // 空串保持空
         assert_eq!(protect_secret("").unwrap(), "");
