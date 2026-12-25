@@ -23,7 +23,7 @@
 
 </div>
 
-> 🇨🇳 **中文用户速览**：专为 **Windows 宿主机 + VMware Workstation / Player** 打造的轻量级 **VMware Unity 融合模式替代工具**。不用打开笨重的整个虚拟机桌面，也不用往虚拟机里安装任何代理软件，即可把虚拟机里的微信、QQ、办公/财务/旧版软件直接做成宿主机**桌面快捷方式**，双击即可作为**独立无缝窗口**运行（关机状态自动后台唤醒，用完可自动挂起省内存）。👉 **[点击查看完整简体中文说明与上手指南 (README_ZH.md)](README_ZH.md)**
+> 🇨🇳 **中文用户速览**：专为 **Windows 宿主机 + VMware Workstation / Player** 打造的轻量级 **VMware Unity 融合模式替代工具**。不用打开笨重的整个虚拟机桌面，也不用往虚拟机里安装任何软件，即可把虚拟机里的**微信、QQ、办公/财务/旧版应用**直接做成宿主机**桌面快捷方式**，双击作为**无缝独立窗口**运行（关机状态自动后台开机，用完还能自动挂起省内存）。👉 **[点击查看完整简体中文说明与上手指南 (README_ZH.md)](README_ZH.md)**
 
 <div align="center">
 <img src="docs/assets/preview-all-apps-en.png" alt="VMware RemoteApp Studio — Unified All Apps Launcher" width="960" />
@@ -38,7 +38,7 @@ Before downloading, make sure your setup matches these 4 requirements so everyth
 | Requirement | Supported | Important Note |
 | --- | --- | --- |
 | **Host PC** | ✅ Windows 10 / 11 (64-bit) | With **VMware Workstation Pro** or **VMware Player** installed |
-| **Guest VM Edition** | ✅ Windows 7 / 8 / 10 / 11 **Pro / Enterprise / Ultimate / Server** | ❌ **Windows Home edition VMs are NOT supported** (Windows itself disables RemoteApp hosting on Home editions) |
+| **Guest VM Edition** | ✅ Windows 7 / 8 / 10 / 11 **Pro / Enterprise / Ultimate / Server** | ❌ **Windows Home edition VMs are NOT supported** (check `Settings → System → About` inside your VM; your **host** PC can be Home or Pro) |
 | **Guest Account Password** | ✅ Local Administrator account **with a password set** | ❌ Blank passwords are blocked by VMware Tools & Windows RDP |
 | **Guest Software** | ✅ Standard **VMware Tools** only | 🎉 **Zero third-party guest agent** — nothing else to install inside the VM |
 
@@ -125,7 +125,9 @@ Because this tool manages VM credentials and configures RemoteApp policies, here
 - **What happens if my VM changes DHCP IP or is powered off when I click a desktop shortcut?**  
   Desktop shortcuts run via a stable launcher mirror (`%APPDATA%\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe --launch ...`), so they never break even if you move the downloaded EXE or the VM gets a new DHCP IP. Stopped/suspended VMs wake headlessly in the background automatically.
 - **Why does Windows SmartScreen show "Windows protected your PC" on first launch?**  
-  Like most free open-source Rust projects, the EXE does not carry a paid commercial EV code-signing certificate. You can inspect the source, verify the [GitHub Actions Release build](https://github.com/xxblog/vmware-remoteapp/actions), or build locally in 1 command via `.\build.ps1`.
+  Like most free open-source indie tools, the EXE does not carry a paid commercial code-signing certificate. Click **"More info" → "Run anyway"** to launch, or verify the automated [GitHub Actions Release build](https://github.com/xxblog/vmware-remoteapp/actions) / compile locally via `.\build.ps1`.
+- **Apps won't connect or something went wrong — where do I check?**  
+  First run **Health → One-Click Auto-Fix** for that VM; if issues persist, click **Logs** at the bottom-right corner of the app to inspect or copy detailed error logs when opening a GitHub Issue.
 - **Apps look blurry or tiny on a 4K / HiDPI display — how do I fix it?**  
   Open **Settings** → assign the built-in **4K Ultra Sharp** preset to your VM (or enable DPI scaling inside your custom preset).
 
