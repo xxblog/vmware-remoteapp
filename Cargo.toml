@@ -6,7 +6,6 @@ description = "Single-host, zero-guest-agent VMware RemoteApp studio and launche
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/xxblog/vmware-remoteapp"
-homepage = "https://github.com/xxblog/vmware-remoteapp"
 keywords = ["vmware", "remoteapp", "rdp", "windows", "launcher"]
 categories = ["gui", "os::windows-apis", "virtualization"]
 

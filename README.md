@@ -1,79 +1,110 @@
+<div align="center">
+
+<img src="docs/assets/logo.png" width="112" height="112" alt="VMware RemoteApp Studio Logo" />
+
 # VMware RemoteApp Studio
 
-[English](README.md) | [简体中文](README_ZH.md)
+**Run any Windows app inside your VMware VMs directly on your host desktop like a native window — no full VM screen, no guest agent to install.**
 
-**A single-file, zero-guest-agent Windows RemoteApp studio and command launcher for VMware Workstation / Player — built in pure Rust.**
+[![Latest Release](https://img.shields.io/github/v/release/xxblog/vmware-remoteapp?style=flat-square&color=6E7BF2&label=Release)](https://github.com/xxblog/vmware-remoteapp/releases)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/xxblog/vmware-remoteapp/ci.yml?style=flat-square&label=Build)](https://github.com/xxblog/vmware-remoteapp/actions)
+[![Platform](https://img.shields.io/badge/Host-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/xxblog/vmware-remoteapp/releases)
+[![Guests](https://img.shields.io/badge/Guests-Win7%20--%20Win11%20%2F%20Server-34D399?style=flat-square)](#requirements)
+[![Size](https://img.shields.io/badge/Single%20EXE-~2.5%20MB%20Rust-F59E0B?style=flat-square)](https://github.com/xxblog/vmware-remoteapp/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-Powered directly by VMware Tools (`vmrun`), **no agent, server daemon, or extra executable needs to be installed inside your guest VMs**. Discover Windows guests (Windows 7 through Windows 11 / Windows Server), diagnose and auto-fix RemoteApp readiness in one click, scan guest software with native icons, wake stopped or suspended VMs headlessly on demand, and launch seamless RemoteApp windows directly from the app, system tray, or desktop shortcuts.
+**English** | [简体中文](README_ZH.md)
 
----
+[Screenshots](#-screenshots) · [Why Use It](#-why-vmware-remoteapp-studio) · [Features](#-key-features) · [Quick Start](#-quick-start-in-3-steps) · [FAQ](#-faq)
 
-## Key Features
+<br />
 
-- **Zero Guest Agent & Broad Windows Support (Win7 – Win11 / Server)**
-  - Operates strictly through VMware Tools (`vmrun`) with a PowerShell 2.0-compatible guest script engine — nothing to copy or keep running inside the VM.
-- **Command Obsidian Dark Workspace**
-  - Collapsible VM navigation rail (`64px ⇄ 212px`) with live 4-state badges (Running / Suspended / Stopped / VMX Missing) and custom VM badges (text, color, or custom image).
-  - Unified **All Apps** command launcher across all VMs with instant search, **All / Pinned / Recent** filters, **List / Grid** views, multi-select batch actions, and keyboard-first navigation.
-  - Context-aware **Inspector** panel (docked on wide windows, overlay drawer on compact windows) for quick power actions, RDP presets, and one-click app/VM controls.
-  - Bottom status bar with a resizable activity log drawer (copyable for troubleshooting).
-- **Live Bilingual UI (English & Simplified Chinese)**
-  - Defaults automatically to your Windows UI language (`System`) and switches live between **English** and **简体中文** in Settings without restarting (including main UI, system tray menu, and wake dialogs).
-- **System Tray & Silent Autostart**
-  - Custom dark Win32 system tray menu with pinned/recent Quick Launch, per-VM RemoteApp submenus, power controls (Headless Start / Windowed Start / Resume / Suspend / Shutdown), and one-click "Suspend All Running VMs".
-  - Supports silent boot to tray (`--autostart`) and single-instance activation.
-- **Dynamic Auto-Wake Desktop Shortcuts**
-  - Create native-icon desktop `.lnk` shortcuts (compatible with OneDrive redirected desktops).
-  - Double-clicking launches `mstsc` immediately if the VM is already online; if stopped or suspended, a compact wake overlay boots the VM headlessly, resolves its current DHCP IP, writes a UTF-16 LE BOM `.rdp` file (preventing non-ASCII title corruption), and launches seamlessly.
-- **Optional Local `.rdp` Auto-Signing**
-  - Built-in self-signed certificate wizard (`rdpsign.exe`) to eliminate Windows "Unknown Publisher" RemoteApp security prompts locally, with one-click cleanup.
-- **7-Point Guest Health Check & One-Click Auto-Fix**
-  - Inspects Windows edition/build, administrator elevation & UAC token filtering, RDP enablement, actual listening RDP port consistency, `TermService` status, `TSAppAllowList` policy, and scoped firewall rules — then repairs failing items in a single click.
-- **4 Tunable RDP Presets + Safety Guardrails**
-  - Ships with **Balanced**, **4K Ultra Sharp**, **Office Peripherals**, and **Win7 / Lightweight** presets, plus custom preset creation, duplication, restore defaults, and real-time warnings for risky redirection combinations (e.g., full drive sharing).
-- **Secure Credential & Config Storage**
-  - Guest passwords are encrypted per-user with **Windows DPAPI** (`CryptProtectData`) on disk and passed to `mstsc` via Win32 `CredWriteW` (never exposed on command lines).
-  - App icons are externalized to standalone `.png`/`.ico` files; `store.json` is written atomically with automatic corrupt-file backup and sanitized JSON import/export.
+<img src="docs/assets/preview-all-apps-en.png" alt="VMware RemoteApp Studio — Unified All Apps Launcher" width="960" />
+
+</div>
 
 ---
 
-## Requirements
+## 🤔 Why VMware RemoteApp Studio?
 
-- **Host OS**: Windows 10 / Windows 11 (x64)
-- **Hypervisor**: VMware Workstation Pro / Player with `vmrun.exe` available (auto-detected, or configurable in Settings)
-- **Guest VMs**: Windows 7 / 8 / 10 / 11 or Windows Server with **VMware Tools** installed and a password-protected local Administrator account
+Need to run legacy ERP tools, isolated work software, Adobe/Office suites, or multi-account messengers inside VMware — without cluttering your main Windows PC or constantly switching into a heavy full-screen VM window?
 
----
+**VMware RemoteApp Studio** turns apps installed inside your VMware Workstation / Player Windows VMs into **seamless, standalone windows** right on your host taskbar. Just click to launch — even if the VM is currently powered off.
 
-## Quick Start
-
-1. Download `vmware-remoteapp.exe` from [GitHub Releases](https://github.com/xxblog/vmware-remoteapp/releases) (or build locally with `.\build.ps1`) and run it directly — no installer required.
-2. On first launch, VMware RemoteApp Studio scans your local VMware inventory for Windows VMs (you can also add any `.vmx` manually via **Add VM**).
-3. Select a VM in the left rail, open its **Settings** tab, and enter the Windows administrator username and password.
-4. Open the **Health** tab and run **One-Click Auto-Fix** to configure RemoteApp registry policies, RDP service, and firewall rules inside the guest.
-5. Open the **Discover** tab to scan the guest's Desktop & Start Menu (or manually enter any portable `.exe` path and arguments) and publish apps to your launcher.
-6. Return to **Apps** (or **All Apps**) to launch immediately, pin favorites, or send auto-wake shortcuts to your Windows desktop.
+| Everyday Scenario | Traditional VMware Window | With VMware RemoteApp Studio |
+| --- | --- | --- |
+| **Opening a VM app** | Boot VM → wait for login → navigate a second desktop | **One click** from launcher, system tray, or desktop shortcut |
+| **Window experience** | Trapped inside a heavy nested desktop box | **Native floating window** on your host taskbar & multi-monitor setup |
+| **Software inside VM** | Often requires third-party agents or manual scripts | **Zero guest agent** — only standard VMware Tools needed |
+| **VM powered off / suspended** | Manually start VM first, check DHCP IP | **Auto-wakes headlessly in background**, resolves latest IP & connects |
+| **RemoteApp registry & firewall** | Tedious manual registry + GPO + firewall tweaks | **7-point health check & 1-click Auto-Fix** |
 
 ---
 
-## Command-Line Interface
+## ✨ Key Features
 
-Desktop shortcuts and automation scripts can invoke the executable directly:
-
-```powershell
-# Launch a published RemoteApp (wakes the VM headlessly if stopped or suspended)
-.\vmware-remoteapp.exe --launch "<vm_id>" "<app_alias>"
-
-# Launch the full remote desktop of a VM
-.\vmware-remoteapp.exe --desktop "<vm_id>"
-
-# Start silently in the system tray (used by Windows startup integration)
-.\vmware-remoteapp.exe --autostart
-```
+- 🪟 **Seamless Native-Like Windows** — Apps from Windows 7, 8, 10, 11, or Windows Server run side by side with your host apps, with clipboard sync, HiDPI scaling, and multi-monitor dragging.
+- 🪶 **Single Portable EXE (~2.5 MB) & Zero Guest Agent** — Written in pure Rust with no runtime dependencies. Nothing to copy, install, or keep running inside your VMs (communicates directly through VMware Tools / `vmrun`).
+- ⚡ **Auto-Wake Desktop Shortcuts & System Tray** — Pin apps to your Windows desktop with their real icons or launch from a sleek dark Win32 tray menu. Even if the VM is shut down or suspended, it wakes silently in the background and opens your app automatically.
+- 🌐 **Live Bilingual UI (English / 简体中文)** — Automatically matches your Windows language and switches live in Settings without restarting (main UI, tray menu, and wake overlay).
+- 🩺 **7-Point Health Check & One-Click Auto-Fix** — Automatically checks Windows edition, UAC/elevation, RDP state, listening port match, `TermService`, `TSAppAllowList`, and firewall rules — and fixes everything in one click.
+- 🎨 **4 Tunable RDP Presets + Safety Guardrails** — Choose from **Balanced**, **4K Ultra Sharp**, **Office Peripherals**, and **Win7 / Lightweight**, or build custom presets with live security warnings (e.g., before exposing full local drives).
+- 🔒 **Per-User DPAPI Encryption & Optional `.rdp` Signing** — Guest passwords are encrypted per-user with Windows DPAPI on disk and injected via Win32 `CredWriteW` (never exposed in command lines). Built-in self-signed cert wizard eliminates Windows "Unknown Publisher" prompts locally.
 
 ---
 
-## Keyboard Shortcuts
+## 📸 Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-vm-grid-en.png" alt="Per-VM Workspace & Grid View" />
+      <br />
+      <b>Per-VM Workspace & Grid View</b><br />
+      <sub>Manage Apps, Discover software, run Health Checks, or open Full Desktop per VM.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-settings-en.png" alt="Settings, Live Language Switch & RDP Presets" />
+      <br />
+      <b>Settings, RDP Presets & Live Language Switch</b><br />
+      <sub>Tune display/device presets, switch UI language instantly, enable tray & autostart.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🚀 Quick Start in 3 Steps
+
+> [!TIP]
+> **Requirements**: Windows 10/11 (x64) host with **VMware Workstation Pro / Player**, and Windows 7–11 / Server guest VMs with **VMware Tools** installed and a password-protected Administrator account.
+
+1. **Download & Run**  
+   Grab the latest single-file `vmware-remoteapp.exe` from [GitHub Releases](https://github.com/xxblog/vmware-remoteapp/releases) and launch it directly — no installation required. Your local VMware VMs are discovered automatically.
+2. **Enter Password & Auto-Fix**  
+   Click a VM in the left rail → open **Settings** to save its Windows Administrator username & password → open **Health** and click **One-Click Auto-Fix** to enable RemoteApp policies and firewall rules automatically.
+3. **Add Apps & Launch**  
+   Open **Discover** to scan your VM's Desktop & Start Menu (or enter any portable `.exe` path) and publish apps. Return to **All Apps** to launch immediately, pin favorites, or send auto-wake shortcuts straight to your desktop!
+
+---
+
+## ❓ FAQ
+
+- **Do I need to install any companion software inside my VM?**  
+  No. As long as standard **VMware Tools** is installed, everything runs over VMware's built-in `vmrun` channel with zero leftover daemons or background agents.
+- **Does it work with older Windows 7 VMs?**  
+  Yes! The built-in guest script engine is fully PowerShell 2.0 compatible and ships with a dedicated **Win7 / Lightweight** preset.
+- **What happens if my VM changes DHCP IP or is turned off when I click a desktop shortcut?**  
+  Desktop shortcuts call `vmware-remoteapp.exe --launch ...` dynamically rather than hardcoding an IP. If the VM is off or suspended, a compact wake window starts it headlessly, reads the fresh IP, and opens your app seamlessly.
+- **How are my VM passwords stored?**  
+  Passwords are encrypted with **Windows DPAPI** (tied to your current Windows user account) before being written to disk, and handed to `mstsc` via the native Win32 `CredWriteW` API.
+
+---
+
+## ⚙️ Advanced Usage & Building from Source
+
+<details>
+<summary><b>⌨️ Keyboard Shortcuts</b></summary>
 
 | Shortcut | Action |
 | --- | --- |
@@ -83,50 +114,68 @@ Desktop shortcuts and automation scripts can invoke the executable directly:
 | `Tab` | Cycle sub-views inside a VM workspace |
 | `F5` | Refresh the active view (Apps / Discover / Health) |
 | `Ctrl+Shift+R` | Rescan local VMware VMs and live states |
-| `↑` / `↓` | Move app selection (from search bar, `↓` jumps into results) |
+| `↑` / `↓` | Move selection (`↓` from search bar jumps into results) |
 | `Enter` | Launch the selected app (or top search result) |
-| `Ctrl+D` | Create a desktop shortcut for the selected app |
+| `Ctrl+D` | Create an auto-wake desktop shortcut |
 | `Ctrl+E` | Edit the selected app's name, path, or arguments |
-| `Delete` | Remove the selected or checked app(s) (with confirmation) |
-| `Esc` | Layered dismiss: modal → log drawer → multi-select → search query |
+| `Delete` | Remove selected/checked app(s) with confirmation |
+| `Esc` | Layered dismiss: modal → log drawer → multi-select → search |
 
----
+</details>
 
-## Data Storage
+<details>
+<summary><b>💻 Command-Line Interface (CLI)</b></summary>
 
-All configuration, DPAPI-encrypted credentials, extracted icons, and temporary `.rdp` files stay under your user profile:
+Desktop shortcuts and automation scripts can invoke the binary directly:
 
-```text
-%APPDATA%\VMwareRemoteAppStudio\
-├── store.json          # VMs, presets, language & UI prefs (atomic writes)
-├── icons\              # Extracted .png / .ico app icons & custom VM badges
-└── rdp\                # Dynamically generated UTF-16 LE BOM .rdp files
+```powershell
+# Launch a published RemoteApp (wakes the VM headlessly if stopped or suspended)
+.\vmware-remoteapp.exe --launch "<vm_id>" "<app_alias>"
+
+# Launch the full remote desktop of a VM
+.\vmware-remoteapp.exe --desktop "<vm_id>"
+
+# Start silently minimized to the system tray (used by Windows startup integration)
+.\vmware-remoteapp.exe --autostart
 ```
 
----
+</details>
 
-## Building from Source
+<details>
+<summary><b>📁 Local Data Storage</b></summary>
+
+All configuration, DPAPI-encrypted credentials, extracted app icons, and temporary `.rdp` files are stored cleanly under your user profile:
+
+```text
+%APPDATA%\VMware-RemoteApp-Studio\
+├── store.json              # VMs, presets, language & UI prefs (atomic writes)
+└── vms\<vm_id>\
+    ├── icons\              # Extracted .png / .ico app icons & custom VM badges
+    └── rdp\                # Dynamically generated UTF-16 LE BOM .rdp files
+```
+
+</details>
+
+<details>
+<summary><b>🛠️ Build from Source</b></summary>
 
 Prerequisites:
 - [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc` toolchain)
-- Windows SDK (`rc.exe` is auto-located by `build.rs` to embed the multi-resolution application icon)
-
-Build a standalone release binary (`dist\vmware-remoteapp.exe`):
+- Windows SDK (`build.rs` auto-locates `rc.exe` to embed the multi-resolution icon)
 
 ```powershell
+# One-click standalone release build -> dist\vmware-remoteapp.exe
 .\build.ps1
+
+# Or run checks and unit tests directly
+cargo check --all-targets --locked
+cargo test --all-targets --locked
 ```
 
-Or run checks and unit tests directly with Cargo:
-
-```powershell
-cargo check --all-targets
-cargo test --all-targets
-cargo build --release
-```
+</details>
 
 ---
 
-## License
+## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). If this project saves you time, consider giving it a ⭐ on GitHub!
