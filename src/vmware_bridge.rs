@@ -1,0 +1,1932 @@
+use crate::i18n::{self, tr};
+use crate::model::{
+    is_safe_alias, CandidateScanResult, GuestCandidateApp, HealthItem, PublishedApp, VmRecord,
+    VmRunState, DEFAULT_RDP_PORT,
+};
+use crate::proc_util::{format_cmd_error, ps_single_quote_escape, run_cmd_with_timeout, write_utf8_bom_file};
+use crate::win_api;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use winreg::enums::*;
+use winreg::RegKey;
+
+const TS_ALLOWLIST_REG_BASE: &str =
+    r"HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\TSAppAllowList";
+const TS_ALLOWLIST_APPS_REG: &str =
+    r"HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\TSAppAllowList\Applications";
+
+/// 纯 PowerShell 2.0 兼容公共前导（JSON 序列化 + 管理员校验 + 图标提取 + 无 BOM UTF-8 输出，彻底兼容 Win7~Win11）
+/// 使用 ArrayList 替代 `@() +=` 消除大列表 O(n²) 拷贝开销。
+const PS_GUEST_PRELUDE: &str = r#"
+function Escape-VmraStr([string]$s){
+if($null -eq $s){return ''}
+$sb=New-Object System.Text.StringBuilder
+for($i=0;$i -lt $s.Length;$i++){
+$ch=$s[$i];$code=[int][char]$ch
+if($ch -eq '\'){[void]$sb.Append('\\')}
+elseif($ch -eq '"'){[void]$sb.Append('\"')}
+elseif($code -eq 8){[void]$sb.Append('\b')}
+elseif($code -eq 12){[void]$sb.Append('\f')}
+elseif($code -eq 10){[void]$sb.Append('\n')}
+elseif($code -eq 13){[void]$sb.Append('\r')}
+elseif($code -eq 9){[void]$sb.Append('\t')}
+elseif($code -lt 32){[void]$sb.Append(('\u{0:x4}' -f $code))}
+else{[void]$sb.Append($ch)}
+}
+return $sb.ToString()
+}
+function ConvertTo-VmraJson($val){
+if($null -eq $val){return 'null'}
+if($val -is [bool]){if($val){return 'true'}else{return 'false'}}
+if($val -is [int] -or $val -is [long] -or $val -is [double] -or $val -is [decimal] -or $val -is [uint32]){return [string]$val}
+if($val -is [string]){return '"'+(Escape-VmraStr $val)+'"'}
+if($val -is [System.Collections.IDictionary]){
+$parts=New-Object System.Collections.ArrayList
+foreach($k in $val.Keys){[void]$parts.Add('"'+(Escape-VmraStr ([string]$k))+'":'+(ConvertTo-VmraJson $val[$k]))}
+return '{'+($parts -join ',')+'}'
+}
+if($val -is [System.Collections.IEnumerable]){
+$parts=New-Object System.Collections.ArrayList
+foreach($item in $val){[void]$parts.Add((ConvertTo-VmraJson $item))}
+return '['+($parts -join ',')+']'
+}
+return '"'+(Escape-VmraStr ([string]$val))+'"'
+}
+function Test-VmraAdmin{
+$ident=[Security.Principal.WindowsIdentity]::GetCurrent()
+$princ=New-Object Security.Principal.WindowsPrincipal($ident)
+return $princ.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Get-VmraIconB64([string]$p){
+if(!$p -or !(Test-Path -LiteralPath $p)){return $null}
+try{
+$ico=[System.Drawing.Icon]::ExtractAssociatedIcon($p)
+if($ico){
+$bmp=$ico.ToBitmap()
+$ms=New-Object System.IO.MemoryStream
+$bmp.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png)
+$b64=[Convert]::ToBase64String($ms.ToArray())
+$ms.Dispose();$bmp.Dispose();$ico.Dispose()
+return $b64
+}
+}catch{}
+return $null
+}
+function Write-VmraOut($obj){
+[System.IO.File]::WriteAllText($VMRA_OUT,(ConvertTo-VmraJson $obj),(New-Object System.Text.UTF8Encoding($false)))
+}
+"#;
+
+/// 宿主机自动扫描到的本机 VMware 虚拟机实时快照
+#[derive(Debug, Clone)]
+pub struct ScannedVm {
+    pub name: String,
+    pub vmx_path: String,
+    pub os_label: String,
+    pub is_windows: bool,
+    pub run_state: VmRunState,
+    pub guest_ip: String,
+}
+
+/// 批量发布回传结果（含在虚拟机提取到的新图标与不存在路径告警）
+#[derive(Debug, Clone, Default)]
+pub struct PublishBatchOutcome {
+    pub extracted_icons: HashMap<String, String>,
+    pub missing_paths: Vec<String>,
+}
+
+/// 单次读取 `.vmx` 解析出的完整元数据（避免重复读盘 3~5 次）
+#[derive(Debug, Clone, Default)]
+struct VmxMeta {
+    display_name: Option<String>,
+    guest_os: Option<String>,
+    checkpoint_vm_state: Option<String>,
+    macs: Vec<String>,
+}
+
+fn parse_vmx_text(text: &str) -> VmxMeta {
+    let mut meta = VmxMeta::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("displayName") && meta.display_name.is_none() {
+            meta.display_name = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("guestOS") && meta.guest_os.is_none() {
+            meta.guest_os = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("checkpoint.vmState")
+            && meta.checkpoint_vm_state.is_none()
+        {
+            meta.checkpoint_vm_state = Some(val.to_string());
+        } else {
+            let kl = key.to_ascii_lowercase();
+            if kl.starts_with("ethernet")
+                && (kl.ends_with(".address") || kl.ends_with(".generatedaddress"))
+            {
+                if let Some(m) = normalize_mac(val) {
+                    if !meta.macs.contains(&m) {
+                        meta.macs.push(m);
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+fn read_vmx_meta(vmx_path: &str) -> Option<VmxMeta> {
+    let text = win_api::read_text_auto_encoding(Path::new(vmx_path)).ok()?;
+    Some(parse_vmx_text(&text))
+}
+
+/// 路径规范化（零额外分配复用到外部缓冲，消除正反斜杠、前缀与大小写差异）
+pub(crate) fn normalize_vmx_key_into(path: &str, out: &mut String) {
+    out.clear();
+    let trimmed = path.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    out.reserve(stripped.len());
+    for ch in stripped.chars() {
+        if ch == '/' {
+            out.push('\\');
+        } else if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+/// 路径规范化（消除正反斜杠、前缀与大小写差异，杜绝同一虚拟机重复或误判）
+pub fn normalize_vmx_key(path: &str) -> String {
+    let mut out = String::new();
+    normalize_vmx_key_into(path, &mut out);
+    out
+}
+
+fn classify_vmrun_driver(path: &str) -> &'static str {
+    let low = path.to_ascii_lowercase();
+    if low.contains("player") && !low.contains("workstation") {
+        "player"
+    } else {
+        "ws"
+    }
+}
+
+/// 自动定位宿主机上的 `vmrun.exe` 与对应驱动类型（支持 Workstation 与 Player）
+pub fn locate_vmrun_with_type(custom_path: &str) -> Option<(String, &'static str)> {
+    let custom = custom_path.trim();
+    if !custom.is_empty() && Path::new(custom).exists() {
+        return Some((custom.to_string(), classify_vmrun_driver(custom)));
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    const REG_CANDIDATES: &[(&str, &str)] = &[
+        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation", "ws"),
+        (r"SOFTWARE\VMware, Inc.\VMware Workstation", "ws"),
+        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Player", "player"),
+        (r"SOFTWARE\VMware, Inc.\VMware Player", "player"),
+    ];
+    for &(reg, driver) in REG_CANDIDATES {
+        if let Ok(key) = hklm.open_subkey_with_flags(reg, KEY_READ) {
+            if let Ok(dir) = key.get_value::<String, _>("InstallPath") {
+                let p = Path::new(&dir).join("vmrun.exe");
+                if p.exists() {
+                    return Some((p.to_string_lossy().to_string(), driver));
+                }
+            }
+        }
+    }
+    const DEFAULT_PATHS: &[(&str, &str)] = &[
+        (r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe", "ws"),
+        (r"C:\Program Files\VMware\VMware Workstation\vmrun.exe", "ws"),
+        (r"C:\Program Files (x86)\VMware\VMware Player\vmrun.exe", "player"),
+        (r"C:\Program Files\VMware\VMware Player\vmrun.exe", "player"),
+    ];
+    for &(p, driver) in DEFAULT_PATHS {
+        if Path::new(p).exists() {
+            return Some((p.to_string(), driver));
+        }
+    }
+    None
+}
+
+fn vmrun_base_cmd(vmrun: &str, drv: &str) -> Command {
+    let mut cmd = Command::new(vmrun);
+    cmd.args(["-T", drv]).creation_flags(win_api::CREATE_NO_WINDOW);
+    cmd
+}
+
+fn vmrun_guest_cmd(vmrun: &str, drv: &str, vm: &VmRecord) -> Command {
+    let mut cmd = vmrun_base_cmd(vmrun, drv);
+    cmd.args(["-gu", vm.username.trim(), "-gp", &vm.password]);
+    cmd
+}
+
+/// 探测单个 .vmx 的名称与操作系统标签（单次读盘，供手动添加选择文件后自动填充）
+pub fn probe_vmx_metadata(vmx_path: &str) -> (String, String, bool) {
+    let meta = read_vmx_meta(vmx_path);
+    let name = meta
+        .as_ref()
+        .and_then(|m| m.display_name.clone())
+        .unwrap_or_else(|| fallback_vm_name(vmx_path));
+    let (os_label, is_win) = meta
+        .as_ref()
+        .and_then(|m| m.guest_os.as_deref())
+        .map(friendly_os)
+        .unwrap_or_else(|| ("Windows".to_string(), true));
+    (name, os_label, is_win)
+}
+
+fn detect_vm_run_state_with_meta(
+    vmx_path: &str,
+    running_set: &HashSet<String>,
+    meta: Option<&VmxMeta>,
+) -> VmRunState {
+    if !Path::new(vmx_path).exists() {
+        return VmRunState::Missing;
+    }
+    if running_set.contains(&normalize_vmx_key(vmx_path)) {
+        return VmRunState::Running;
+    }
+    if let Some(state_file) = meta.and_then(|m| m.checkpoint_vm_state.as_deref()) {
+        let trimmed = state_file.trim();
+        if !trimmed.is_empty() {
+            let parent = Path::new(vmx_path).parent().unwrap_or_else(|| Path::new("."));
+            if parent.join(trimmed).exists() {
+                return VmRunState::Suspended;
+            }
+        }
+    }
+    VmRunState::Stopped
+}
+
+fn sort_scanned_vms(list: &mut [ScannedVm]) {
+    list.sort_by_cached_key(|v| {
+        let rank = match v.run_state {
+            VmRunState::Running => 0u8,
+            VmRunState::Suspended => 1u8,
+            VmRunState::Stopped => 2u8,
+            VmRunState::Missing => 3u8,
+        };
+        (rank, !v.is_windows, v.name.to_lowercase())
+    });
+}
+
+/// 并行探测一组运行中虚拟机的 Guest IP（仅对 Running 条目建线程，避免为关机虚拟机空建线程）
+fn query_running_ips_parallel(
+    vmrun_info: Option<&(String, &'static str)>,
+    running_vmx_with_macs: Vec<(String, String, Vec<String>)>,
+) -> HashMap<String, String> {
+    let Some((exe, drv)) = vmrun_info else {
+        return HashMap::new();
+    };
+    if running_vmx_with_macs.is_empty() {
+        return HashMap::new();
+    }
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(running_vmx_with_macs.len());
+        for (norm_key, vmx_path, macs) in &running_vmx_with_macs {
+            handles.push(s.spawn(move || {
+                let ip = query_guest_ip_with_macs(exe, drv, vmx_path, Some(macs.as_slice()));
+                (norm_key.clone(), ip)
+            }));
+        }
+        let mut map = HashMap::with_capacity(handles.len());
+        for h in handles {
+            if let Ok((k, Some(ip))) = h.join() {
+                map.insert(k, ip);
+            }
+        }
+        map
+    })
+}
+
+/// 单趟合并发现本机虚拟机 + 刷新已知虚拟机状态（仅调用一次 `vmrun list` 且共享已查出的运行中 IP）
+pub fn discover_and_refresh_vms(
+    custom_vmrun: &str,
+    known_vmx_paths: &[String],
+) -> (Vec<ScannedVm>, HashMap<String, (VmRunState, Option<String>)>) {
+    let vmrun_info = locate_vmrun_with_type(custom_vmrun);
+    let running_set: HashSet<String> = vmrun_info
+        .as_ref()
+        .map(|(exe, drv)| list_running_vmx(exe, drv))
+        .unwrap_or_default();
+
+    // 1. 汇总 inventory 与正在运行的 VMX，并对每个 .vmx 仅读盘解析一次 VmxMeta
+    let mut vmx_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for (path, name) in read_vmware_inventory() {
+        let key = normalize_vmx_key(&path);
+        vmx_map.entry(key).or_insert((path, name));
+    }
+    for running_key in &running_set {
+        vmx_map
+            .entry(running_key.clone())
+            .or_insert_with(|| (running_key.clone(), None));
+    }
+
+    fn cached_vmx_meta<'a>(
+        cache: &'a mut HashMap<String, Option<VmxMeta>>,
+        norm_key: &str,
+        vmx_path: &str,
+    ) -> Option<&'a VmxMeta> {
+        cache
+            .entry(norm_key.to_string())
+            .or_insert_with(|| read_vmx_meta(vmx_path))
+            .as_ref()
+    }
+
+    let mut meta_cache: HashMap<String, Option<VmxMeta>> = HashMap::new();
+
+    // 收集所有需要探测 IP 的 Running 虚拟机（合并 discovered + known，去重）
+    let mut running_targets: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut scanned_drafts: Vec<(String, String, String, VmRunState, String, bool)> =
+        Vec::with_capacity(vmx_map.len());
+
+    for (norm_key, (vmx_path, inv_name)) in vmx_map {
+        let meta = cached_vmx_meta(&mut meta_cache, &norm_key, &vmx_path).cloned();
+        let name = inv_name
+            .or_else(|| meta.as_ref().and_then(|m| m.display_name.clone()))
+            .unwrap_or_else(|| fallback_vm_name(&vmx_path));
+        let run_state = detect_vm_run_state_with_meta(&vmx_path, &running_set, meta.as_ref());
+        let (os_label, is_windows) = meta
+            .as_ref()
+            .and_then(|m| m.guest_os.as_deref())
+            .map(friendly_os)
+            .unwrap_or_else(|| ("Windows".to_string(), true));
+        if run_state == VmRunState::Running {
+            let macs = meta.map(|m| m.macs).unwrap_or_default();
+            running_targets
+                .entry(norm_key.clone())
+                .or_insert_with(|| (vmx_path.clone(), macs));
+        }
+        scanned_drafts.push((norm_key, vmx_path, name, run_state, os_label, is_windows));
+    }
+
+    let mut known_states_draft: Vec<(String, VmRunState)> = Vec::with_capacity(known_vmx_paths.len());
+    for p in known_vmx_paths {
+        let norm_key = normalize_vmx_key(p);
+        let meta = cached_vmx_meta(&mut meta_cache, &norm_key, p).cloned();
+        let st = detect_vm_run_state_with_meta(p, &running_set, meta.as_ref());
+        if st == VmRunState::Running {
+            let macs = meta.map(|m| m.macs).unwrap_or_default();
+            running_targets
+                .entry(norm_key.clone())
+                .or_insert_with(|| (p.clone(), macs));
+        }
+        known_states_draft.push((norm_key, st));
+    }
+
+    // 2. 一次性并行探测所有去重后的 Running VM IP
+    let ip_tasks: Vec<(String, String, Vec<String>)> = running_targets
+        .into_iter()
+        .map(|(k, (p, m))| (k, p, m))
+        .collect();
+    let ip_map = query_running_ips_parallel(vmrun_info.as_ref(), ip_tasks);
+
+    let mut list: Vec<ScannedVm> = scanned_drafts
+        .into_iter()
+        .map(|(norm_key, vmx_path, name, run_state, os_label, is_windows)| {
+            let guest_ip = if run_state == VmRunState::Running {
+                ip_map.get(&norm_key).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            ScannedVm {
+                name,
+                vmx_path,
+                os_label,
+                is_windows,
+                run_state,
+                guest_ip,
+            }
+        })
+        .collect();
+    sort_scanned_vms(&mut list);
+
+    let known_states: HashMap<String, (VmRunState, Option<String>)> = known_states_draft
+        .into_iter()
+        .map(|(norm_key, st)| {
+            let ip = if st == VmRunState::Running {
+                ip_map.get(&norm_key).cloned()
+            } else {
+                None
+            };
+            (norm_key, (st, ip))
+        })
+        .collect();
+
+    (list, known_states)
+}
+
+/// 免客户端直通：在虚拟机内执行 7 项深度环境体检（兼容 Win7 PS 2.0 ~ Win11）
+pub fn guest_health_check(custom_vmrun: &str, vm: &VmRecord) -> Result<Vec<HealthItem>, String> {
+    let script = format!(
+        r#"$ErrorActionPreference='SilentlyContinue'
+$items=New-Object System.Collections.ArrayList
+$cv=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$buildNum=0;[void][int]::TryParse("$($cv.CurrentBuild)",[ref]$buildNum)
+$prod="$($cv.ProductName)"
+if($buildNum -ge 22000 -and $prod -match 'Windows 10'){{$prod=$prod -replace 'Windows 10','Windows 11'}}
+$prodFull="$prod (Build $buildNum)"
+$isHome=($prod -match 'Home|家庭')
+[void]$items.Add(@{{key='os';title='Windows 版本兼容性';level=$(if($isHome){{'warn'}}else{{'ok'}});detail=$(if($isHome){{"$prodFull：家庭版默认不支持 RDP 服务端，需升级专业版/企业版"}}else{{"$prodFull（支持 RemoteApp）"}})}})
+$isAdmin=Test-VmraAdmin
+[void]$items.Add(@{{key='uac';title='管理员提权直通权限 (UAC)';level=$(if($isAdmin){{'ok'}}else{{'fail'}});detail=$(if($isAdmin){{'当前直通会话已获得管理员提权令牌，可修改注册表与防火墙'}}else{{'当前账号受 UAC 令牌过滤限制，无法一键修复或发布。请改用内置 Administrator，或在虚拟机管理员终端开启 LocalAccountTokenFilterPolicy=1'}})}})
+$ts=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$rdpOn=($ts.fDenyTSConnections -eq 0)
+[void]$items.Add(@{{key='rdp';title='远程桌面 (RDP) 开关';level=$(if($rdpOn){{'ok'}}else{{'fail'}});detail=$(if($rdpOn){{'已启用远程桌面 (fDenyTSConnections = 0)'}}else{{'未启用远程桌面 (fDenyTSConnections != 0)'}})}})
+$rdpTcp=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+$actualPort={default_port}
+if($rdpTcp -and $rdpTcp.PortNumber){{$actualPort=[int]$rdpTcp.PortNumber}}
+$portOk=($actualPort -eq {port})
+[void]$items.Add(@{{key='port';title='RDP 监听端口一致性 ({port})';level=$(if($portOk){{'ok'}}else{{'fail'}});detail=$(if($portOk){{"虚拟机 RDP-Tcp 监听端口为 $actualPort，与宿主机配置一致"}}else{{"虚拟机当前监听端口为 $actualPort，但宿主机设置为 {port}；点击一键修复可自动同步并重启服务"}})}})
+$svc=Get-Service -Name 'TermService'
+$svcOn=($svc -and $svc.Status -eq 'Running')
+[void]$items.Add(@{{key='svc';title='TermService 服务状态';level=$(if($svcOn){{'ok'}}else{{'fail'}});detail=$(if($svcOn){{'Remote Desktop Services 运行正常'}}else{{'TermService 未运行，无法接受远程连接'}})}})
+$allowPath='{allow_base}'
+$allowAppsOk=Test-Path "$allowPath\Applications"
+$allowCfg=Get-ItemProperty $allowPath
+$allowEnabled=($allowAppsOk -and ($null -eq $allowCfg.fDisabledAllowList -or $allowCfg.fDisabledAllowList -eq 0))
+[void]$items.Add(@{{key='reg';title='RemoteApp 白名单注册表';level=$(if($allowEnabled){{'ok'}}else{{'warn'}});detail=$(if($allowEnabled){{'TSAppAllowList\Applications 结构正常且已启用'}}else{{'尚未初始化或白名单未开启，点击一键修复自动配置'}})}})
+$fwOk=$false
+if(Get-Command 'Get-NetFirewallRule' -ErrorAction SilentlyContinue){{
+$rules=Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue
+foreach($r in $rules){{
+$pf=$r|Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+if($pf -and ($pf.Protocol -eq 'TCP' -or $pf.Protocol -eq 'Any')){{
+$portHit=$false
+foreach($lp in @($pf.LocalPort)){{if("$lp" -eq '{port}' -or "$lp" -eq 'Any'){{$portHit=$true;break}}}}
+if($portHit){{
+$af=$r|Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+$prog=if($af -and $af.Program){{"$($af.Program)"}}else{{'Any'}}
+if($prog -eq 'Any' -or $prog -match '(?i)svchost\.exe$|\\System$|^System$'){{$fwOk=$true;break}}
+}}
+}}
+}}
+}}else{{
+$ruleTxt=(netsh advfirewall firewall show rule name="VMware-RemoteApp-RDP" verbose 2>&1) -join "`n"
+if($LASTEXITCODE -eq 0 -and ($ruleTxt -match '(Enabled|已启用)\s*:\s*(Yes|是)') -and ($ruleTxt -match '(Action|操作)\s*:\s*(Allow|允许)') -and ($ruleTxt -match '(LocalPort|本地端口)\s*:\s*[^\r\n]*\b{port}\b')){{$fwOk=$true}}
+}}
+[void]$items.Add(@{{key='fw';title='防火墙 TCP {port} 入站放行';level=$(if($fwOk){{'ok'}}else{{'warn'}});detail=$(if($fwOk){{'已检测到已启用的 TCP {port} 入站放行规则'}}else{{'未检测到有效的 TCP {port} 入站放行规则，一键修复可自动添加'}})}})
+Write-VmraOut $items"#,
+        default_port = DEFAULT_RDP_PORT,
+        port = vm.rdp_port,
+        allow_base = TS_ALLOWLIST_REG_BASE,
+    );
+    let raw = run_guest_ps_and_fetch(custom_vmrun, vm, &script, Duration::from_secs(50))?;
+    parse_json_array::<HealthItem>(&raw)
+}
+
+#[derive(Deserialize)]
+struct FixResp {
+    ok: bool,
+    #[serde(default)]
+    error: String,
+}
+
+/// 免客户端直通：一键真实修复虚拟机 RDP、端口、服务、注册表与防火墙（带提权校验，绝不伪造成功）
+pub fn guest_auto_fix(custom_vmrun: &str, vm: &VmRecord) -> Result<Vec<HealthItem>, String> {
+    let fix_script = format!(
+        r#"$ErrorActionPreference='Stop'
+if(-not (Test-VmraAdmin)){{
+Write-VmraOut @{{ok=$false;error='当前直通账号无管理员提权权限（受 UAC 限制）。请改用内置 Administrator，或在虚拟机中以管理员运行：reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f'}}
+exit 0
+}}
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Type DWord
+$allowBase='{allow_base}'
+if(-not (Test-Path -LiteralPath $allowBase)){{New-Item -Path $allowBase -Force|Out-Null}}
+if(-not (Test-Path -LiteralPath "$allowBase\Applications")){{New-Item -Path "$allowBase\Applications" -Force|Out-Null}}
+Set-ItemProperty -Path $allowBase -Name 'fDisabledAllowList' -Value 0 -Type DWord
+$rdpTcpPath='HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+$curPort=(Get-ItemProperty -Path $rdpTcpPath -ErrorAction SilentlyContinue).PortNumber
+$portChanged=($curPort -ne {port})
+if($portChanged){{Set-ItemProperty -Path $rdpTcpPath -Name 'PortNumber' -Value {port} -Type DWord}}
+sc.exe config TermService start= auto|Out-Null
+if($portChanged){{Restart-Service -Name 'TermService' -Force -ErrorAction SilentlyContinue}}
+else{{$svc=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue;if($svc -and $svc.Status -ne 'Running'){{Start-Service -Name 'TermService' -ErrorAction SilentlyContinue}}}}
+$ErrorActionPreference='SilentlyContinue'
+netsh advfirewall firewall delete rule name="VMware-RemoteApp-RDP"|Out-Null
+netsh advfirewall firewall add rule name="VMware-RemoteApp-RDP" dir=in action=allow protocol=TCP localport={port} enable=yes|Out-Null
+Write-VmraOut @{{ok=$true;error=''}}"#,
+        allow_base = TS_ALLOWLIST_REG_BASE,
+        port = vm.rdp_port,
+    );
+    let raw = run_guest_ps_and_fetch(custom_vmrun, vm, &fix_script, Duration::from_secs(60))?;
+    let resp: FixResp = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "{}: {}",
+            tr("解析一键修复结果失败", "Failed to parse auto-fix response"),
+            e
+        )
+    })?;
+    if !resp.ok {
+        return Err(if resp.error.is_empty() {
+            tr("一键修复未获权限执行", "Auto-fix did not run with sufficient privileges").into()
+        } else {
+            resp.error
+        });
+    }
+    guest_health_check(custom_vmrun, vm)
+}
+
+/// 免客户端直通：读取虚拟机里已发布的 RemoteApp（含 RequiredCommandLine 与原生图标）
+pub fn guest_fetch_published_apps(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+) -> Result<Vec<PublishedApp>, String> {
+    let script = format!(
+        r#"$ErrorActionPreference='SilentlyContinue'
+Add-Type -AssemblyName System.Drawing
+$base='{apps_reg}'
+$list=New-Object System.Collections.ArrayList
+if(Test-Path -LiteralPath $base){{
+foreach($k in Get-ChildItem -LiteralPath $base){{
+$p=Get-ItemProperty -LiteralPath $k.PSPath
+$exe="$($p.Path)"
+$iconPath=if($p.IconPath){{"$($p.IconPath)"}}else{{$exe}}
+$b64=Get-VmraIconB64 $iconPath
+$reqCmd=if($p.RequiredCommandLine){{"$($p.RequiredCommandLine)"}}else{{''}}
+[void]$list.Add(@{{alias=$k.PSChildName;name=if($p.Name){{"$($p.Name)"}}else{{$k.PSChildName}};path=$exe;cmdline=$reqCmd;icon_png_b64=$b64}})
+}}
+}}
+Write-VmraOut $list"#,
+        apps_reg = TS_ALLOWLIST_APPS_REG,
+    );
+    let raw = run_guest_ps_and_fetch(custom_vmrun, vm, &script, Duration::from_secs(60))?;
+    parse_json_array::<PublishedApp>(&raw)
+}
+
+#[derive(Deserialize)]
+struct RawScanPayload {
+    #[serde(default)]
+    items: Vec<GuestCandidateApp>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// 构建 5 层全量软件扫描脚本（兼容 Win7 PS 2.0 ~ Win11，复用公共图标提取并用 ArrayList 避免 O(n²)）
+fn build_scan_candidates_ps_script() -> &'static str {
+    r#"$ErrorActionPreference='SilentlyContinue'
+Add-Type -AssemblyName System.Drawing
+$ws=New-Object -ComObject WScript.Shell
+$seen=@{};$iconCache=@{};$list=New-Object System.Collections.ArrayList;$maxItems=500;$truncated=$false
+$badNameRe='uninstall|卸载|readme|help|帮助|website|官网|release notes|license|许可|更新|updater|诊断|反馈|bug\s*report|redistributable|runtime|sdk\b|language pack|\bkb\d{5,}\b|security update|hotfix'
+$badExeRe='^(unins|uninstall|setup|install|update|updater|upgrade|crash|reporter|bugreport|helper|elevat|msiexec|rundll32|regsvr32|cmdow|vc_redist|dotnetfx|ndp\d|dxsetup|vcredist)'
+function Expand-CleanPath([string]$raw){
+if(!$raw){return ''}
+$p=$raw.Trim().Trim('"').Trim()
+if(!$p){return ''}
+return ([System.Environment]::ExpandEnvironmentVariables($p)).Trim().Trim('"').Trim()
+}
+function Get-CachedIconB64([string]$iconSrc){
+if(!$iconSrc){return $null}
+$ik=$iconSrc.ToLower()
+if($iconCache.ContainsKey($ik)){return $iconCache[$ik]}
+$b64=Get-VmraIconB64 $iconSrc
+$iconCache[$ik]=$b64
+return $b64
+}
+function Add-VmraCandidate([string]$name,[string]$exePath,[string]$cmdline,[string]$iconSrc,[bool]$skipNoiseCheck){
+if($script:list.Count -ge $script:maxItems){$script:truncated=$true;return}
+$t=Expand-CleanPath $exePath
+if(!$t -or !($t.ToLower().EndsWith('.exe')) -or !(Test-Path -LiteralPath $t)){return}
+$args=if($cmdline){$cmdline.Trim()}else{''}
+if($t.ToLower().EndsWith('\explorer.exe') -and !$args){$args='::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'}
+$baseExe=[System.IO.Path]::GetFileNameWithoutExtension($t)
+$cleanName=if($name){$name.Trim()}else{$baseExe}
+if(!$cleanName){$cleanName=$baseExe}
+if(!$skipNoiseCheck){
+if($cleanName -match $script:badNameRe){return}
+if($baseExe -match $script:badExeRe){return}
+if($t -match '\\Windows\\Installer\\|\\Temp\\|\\AppData\\Local\\Temp\\'){return}
+}
+$key=($t.ToLower()+'|'+$args.ToLower())
+if($script:seen.ContainsKey($key)){return}
+$script:seen[$key]=$true
+$resolvedIco=$t
+if($iconSrc){
+$candIco=Expand-CleanPath $iconSrc
+if($candIco -and ($candIco.ToLower().EndsWith('.exe') -or $candIco.ToLower().EndsWith('.ico')) -and (Test-Path -LiteralPath $candIco)){$resolvedIco=$candIco}
+}
+$b64=Get-CachedIconB64 $resolvedIco
+[void]$script:list.Add(@{name=$cleanName;path=$t;cmdline=$args;icon_png_b64=$b64})
+}
+function Scan-ShortcutDir([string]$dirPath,[bool]$recurse,[bool]$includeRawExe){
+if(!$dirPath -or !(Test-Path -LiteralPath $dirPath)){return}
+$lnkFiles=if($recurse){Get-ChildItem -LiteralPath $dirPath -Filter '*.lnk' -Recurse}else{Get-ChildItem -LiteralPath $dirPath -Filter '*.lnk'}
+foreach($f in $lnkFiles){
+if($script:truncated){return}
+$n=$f.BaseName
+if($n -match $script:badNameRe){continue}
+try{
+$sc=$ws.CreateShortcut($f.FullName)
+$t="$($sc.TargetPath)"
+$args=if($sc.Arguments){"$($sc.Arguments)".Trim()}else{''}
+$icoHint=if($sc.IconLocation){("$($sc.IconLocation)".Split(','))[0]}else{''}
+Add-VmraCandidate $n $t $args $icoHint $false
+}catch{}
+}
+if($includeRawExe -and !$script:truncated){
+foreach($exe in Get-ChildItem -LiteralPath $dirPath -Filter '*.exe'){
+if($script:truncated){return}
+Add-VmraCandidate $exe.BaseName $exe.FullName '' $exe.FullName $false
+}
+}
+}
+Scan-ShortcutDir "$env:USERPROFILE\Desktop" $false $true
+Scan-ShortcutDir "$env:PUBLIC\Desktop" $false $true
+Scan-ShortcutDir "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" $false $false
+$winDir=if($env:SystemRoot){$env:SystemRoot}else{'C:\Windows'}
+$sys32=Join-Path $winDir 'System32'
+$builtinTools=@(
+@('文件资源管理器 (此电脑)',(Join-Path $winDir 'explorer.exe'),'::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'),
+@('任务管理器',(Join-Path $sys32 'Taskmgr.exe'),''),
+@('记事本',(Join-Path $sys32 'notepad.exe'),''),
+@('画图',(Join-Path $sys32 'mspaint.exe'),''),
+@('计算器',(Join-Path $sys32 'calc.exe'),''),
+@('截图工具',(Join-Path $sys32 'SnippingTool.exe'),''),
+@('命令提示符 (CMD)',(Join-Path $sys32 'cmd.exe'),''),
+@('Windows PowerShell',(Join-Path $sys32 'WindowsPowerShell\v1.0\powershell.exe'),''),
+@('控制面板',(Join-Path $sys32 'control.exe'),''),
+@('注册表编辑器',(Join-Path $winDir 'regedit.exe'),''),
+@('远程桌面连接',(Join-Path $sys32 'mstsc.exe'),''),
+@('写字板',(Join-Path $env:ProgramFiles 'Windows NT\Accessories\wordpad.exe'),''),
+@('服务管理器',(Join-Path $sys32 'mmc.exe'),'services.msc'),
+@('设备管理器',(Join-Path $sys32 'mmc.exe'),'devmgmt.msc'),
+@('磁盘管理',(Join-Path $sys32 'mmc.exe'),'diskmgmt.msc'),
+@('计算机管理',(Join-Path $sys32 'mmc.exe'),'compmgmt.msc'),
+@('事件查看器',(Join-Path $sys32 'mmc.exe'),'eventvwr.msc'),
+@('系统配置 (msconfig)',(Join-Path $sys32 'msconfig.exe'),''),
+@('资源监视器',(Join-Path $sys32 'perfmon.exe'),'/res')
+)
+foreach($bt in $builtinTools){if($script:truncated){break};Add-VmraCandidate $bt[0] $bt[1] $bt[2] $bt[1] $true}
+Scan-ShortcutDir "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" $true $false
+Scan-ShortcutDir "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" $true $false
+foreach($apRoot in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths')){
+if($script:truncated){break}
+if(!(Test-Path -LiteralPath $apRoot)){continue}
+foreach($k in Get-ChildItem -LiteralPath $apRoot){
+if($script:truncated){break}
+$props=Get-ItemProperty -LiteralPath $k.PSPath
+$exe=Expand-CleanPath "$($props.'(default)')"
+if(!$exe -or !($exe.ToLower().EndsWith('.exe')) -or !(Test-Path -LiteralPath $exe)){continue}
+$friendly=''
+try{
+$vi=[System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+if($vi.FileDescription -and $vi.FileDescription.Trim().Length -gt 1){$friendly=$vi.FileDescription.Trim()}
+elseif($vi.ProductName -and $vi.ProductName.Trim().Length -gt 1){$friendly=$vi.ProductName.Trim()}
+}catch{}
+if(!$friendly){$friendly=[System.IO.Path]::GetFileNameWithoutExtension($exe)}
+Add-VmraCandidate $friendly $exe '' $exe $false
+}
+}
+foreach($uRoot in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')){
+if($script:truncated){break}
+if(!(Test-Path -LiteralPath $uRoot)){continue}
+foreach($k in Get-ChildItem -LiteralPath $uRoot){
+if($script:truncated){break}
+$p=Get-ItemProperty -LiteralPath $k.PSPath
+$dn="$($p.DisplayName)".Trim()
+if(!$dn -or $p.SystemComponent -eq 1 -or $p.ParentKeyName -or ($dn -match $script:badNameRe)){continue}
+$foundExe=''
+$dispIco="$($p.DisplayIcon)"
+if($dispIco){
+$cand=Expand-CleanPath (($dispIco -split ',')[0])
+if($cand -and $cand.ToLower().EndsWith('.exe') -and (Test-Path -LiteralPath $cand)){
+$bn=[System.IO.Path]::GetFileNameWithoutExtension($cand)
+if(!($bn -match $script:badExeRe)){$foundExe=$cand}
+}
+}
+if(!$foundExe){
+$loc=Expand-CleanPath "$($p.InstallLocation)"
+if($loc -and (Test-Path -LiteralPath $loc)){
+$exes=@(Get-ChildItem -LiteralPath $loc -Filter '*.exe'|Where-Object{!($_.BaseName -match $script:badExeRe)})
+if($exes.Count -eq 1){$foundExe=$exes[0].FullName}
+elseif($exes.Count -gt 1){
+$dnLow=$dn.ToLower()
+$matched=$exes|Where-Object{$dnLow.Contains($_.BaseName.ToLower())}|Select-Object -First 1
+if($matched){$foundExe=$matched.FullName}
+}
+}
+}
+if($foundExe){Add-VmraCandidate $dn $foundExe '' $foundExe $false}
+}
+}
+Write-VmraOut @{items=$list;truncated=$truncated}"#
+}
+
+/// 免客户端直通：5 层全量扫描虚拟机可添加应用
+pub fn guest_scan_candidates(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+) -> Result<CandidateScanResult, String> {
+    let script = build_scan_candidates_ps_script();
+    let raw = run_guest_ps_and_fetch(custom_vmrun, vm, script, Duration::from_secs(90))?;
+    let parsed: RawScanPayload =
+        serde_json::from_str(&raw).map_err(|e| format!("解析扫描结果失败: {}", e))?;
+    Ok(CandidateScanResult {
+        items: parsed.items,
+        truncated: parsed.truncated,
+    })
+}
+
+fn build_delete_apps_ps_script(aliases: &[String]) -> Result<String, String> {
+    for a in aliases {
+        if !is_safe_alias(a) {
+            return Err(format!("检测到不安全的应用别名「{}」，已拒绝执行注册表删除", a));
+        }
+    }
+    let mut script = format!(
+        "$ErrorActionPreference='Stop'\n$base='{}'\n",
+        TS_ALLOWLIST_APPS_REG
+    );
+    for a in aliases {
+        let _ = writeln!(
+            script,
+            "$target=Join-Path $base '{}';if(Test-Path -LiteralPath $target){{Remove-Item -LiteralPath $target -Recurse -Force}}",
+            ps_single_quote_escape(a),
+        );
+    }
+    script.push_str("Write-VmraOut @{ok=$true}\n");
+    Ok(script)
+}
+
+/// 免客户端直通：安全批量删除一个或多个 RemoteApp 注册表项（强校验别名 + 单引号 LiteralPath）
+pub fn guest_delete_apps_batch(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+    aliases: &[String],
+) -> Result<(), String> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let script = build_delete_apps_ps_script(aliases)?;
+    let _ = run_guest_ps_and_fetch(custom_vmrun, vm, &script, Duration::from_secs(45))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PublishRespItem {
+    alias: String,
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    icon_png_b64: Option<String>,
+}
+
+fn build_publish_apps_ps_script(
+    base_reg_path: &str,
+    apps: &[PublishedApp],
+    skip_icon_aliases: &HashSet<String>,
+) -> String {
+    let mut script = format!(
+        "$ErrorActionPreference='Stop'\n\
+         Add-Type -AssemblyName System.Drawing\n\
+         $base='{base}'\n\
+         $appsRoot=Join-Path $base 'Applications'\n\
+         if(-not (Test-Path -LiteralPath $base)){{New-Item -Path $base -Force|Out-Null}}\n\
+         if(-not (Test-Path -LiteralPath $appsRoot)){{New-Item -Path $appsRoot -Force|Out-Null}}\n\
+         Set-ItemProperty -LiteralPath $base -Name 'fDisabledAllowList' -Value 0 -Type DWord\n\
+         $results=New-Object System.Collections.ArrayList\n",
+        base = ps_single_quote_escape(base_reg_path),
+    );
+
+    for app in apps {
+        let cmd_setting = if app.cmdline.trim().is_empty() { 1 } else { 2 };
+        let need_icon = if app.icon_png_b64.is_none() && !skip_icon_aliases.contains(&app.alias) {
+            "true"
+        } else {
+            "false"
+        };
+        let _ = write!(
+            script,
+            "$alias='{alias}';$exePath='{path}';$k=Join-Path $appsRoot $alias\n\
+             if(-not (Test-Path -LiteralPath $k)){{New-Item -Path $k -Force|Out-Null}}\n\
+             Set-ItemProperty -LiteralPath $k -Name 'Name' -Value '{name}'\n\
+             Set-ItemProperty -LiteralPath $k -Name 'Path' -Value $exePath\n\
+             Set-ItemProperty -LiteralPath $k -Name 'VPath' -Value $exePath\n\
+             Set-ItemProperty -LiteralPath $k -Name 'IconPath' -Value $exePath\n\
+             Set-ItemProperty -LiteralPath $k -Name 'IconIndex' -Value 0 -Type DWord\n\
+             Set-ItemProperty -LiteralPath $k -Name 'CommandLineSetting' -Value {cmd_setting} -Type DWord\n\
+             Set-ItemProperty -LiteralPath $k -Name 'RequiredCommandLine' -Value '{cmd}'\n\
+             Set-ItemProperty -LiteralPath $k -Name 'ShowInTSWA' -Value 0 -Type DWord\n\
+             $exists=Test-Path -LiteralPath $exePath\n\
+             $b64=if($exists -and ${need_icon}){{Get-VmraIconB64 $exePath}}else{{$null}}\n\
+             [void]$results.Add(@{{alias=$alias;exists=$exists;icon_png_b64=$b64}})\n",
+            alias = ps_single_quote_escape(&app.alias),
+            name = ps_single_quote_escape(&app.name),
+            path = ps_single_quote_escape(&app.path),
+            cmd = ps_single_quote_escape(app.cmdline.trim()),
+            cmd_setting = cmd_setting,
+            need_icon = need_icon,
+        );
+    }
+    script.push_str("Write-VmraOut $results\n");
+    script
+}
+
+fn map_publish_outcome(apps: &[PublishedApp], items: Vec<PublishRespItem>) -> PublishBatchOutcome {
+    let path_by_alias: HashMap<&str, &str> = apps
+        .iter()
+        .map(|a| (a.alias.as_str(), a.path.as_str()))
+        .collect();
+    let mut outcome = PublishBatchOutcome::default();
+    for it in items {
+        if !it.exists {
+            if let Some(&path) = path_by_alias.get(it.alias.as_str()) {
+                outcome.missing_paths.push(path.to_string());
+            }
+        }
+        if let Some(b64) = it.icon_png_b64 {
+            outcome.extracted_icons.insert(it.alias, b64);
+        }
+    }
+    outcome
+}
+
+/// 免客户端直通：单次脚本批量发布应用（安全单引号 LiteralPath、无损增量建键绝不清空旧应用、正确设置 CommandLineSetting）
+pub fn guest_publish_apps_batch(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+    apps: &[PublishedApp],
+    skip_icon_aliases: &HashSet<String>,
+) -> Result<PublishBatchOutcome, String> {
+    if apps.is_empty() {
+        return Ok(PublishBatchOutcome::default());
+    }
+    for app in apps {
+        if !is_safe_alias(&app.alias) {
+            return Err(format!(
+                "{}: {}",
+                tr("应用别名含非法字符，已阻止写入", "Invalid characters in app alias"),
+                app.alias
+            ));
+        }
+    }
+    let script = build_publish_apps_ps_script(TS_ALLOWLIST_REG_BASE, apps, skip_icon_aliases);
+    let raw = run_guest_ps_and_fetch(custom_vmrun, vm, &script, Duration::from_secs(60))?;
+    let items = parse_json_array::<PublishRespItem>(&raw)?;
+    Ok(map_publish_outcome(apps, items))
+}
+
+/// 快速检查目标 VM 是否已在运行且 RDP 端口立即可用（核实归属防 IP 漂移错连）
+pub fn quick_check_vm_ready_ip(custom_vmrun: &str, vm: &VmRecord) -> Option<String> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    let running = list_running_vmx(&vmrun, drv);
+    if !running.contains(&normalize_vmx_key(&vm.vmx_path)) {
+        return None;
+    }
+    if let Some(live_ip) = query_guest_ip_with_macs(&vmrun, drv, &vm.vmx_path, None) {
+        if is_tcp_open(&live_ip, vm.rdp_port, 500) {
+            return Some(live_ip);
+        }
+        return None;
+    }
+    // Tools 暂未返回 IP 时，仅在已确认本 VM 正在运行的前提下才检测缓存 last_ip
+    if !vm.last_ip.trim().is_empty() && is_tcp_open(&vm.last_ip, vm.rdp_port, 500) {
+        return Some(vm.last_ip.clone());
+    }
+    None
+}
+
+/// 自动唤醒 VMware 虚拟机并等待目标 RDP 端口就绪，返回最新验证过的 Guest IP（薄泛型壳避免多份单态化膨胀）
+pub fn ensure_vm_awake_and_get_ip<F>(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+    cancel: Option<Arc<AtomicBool>>,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(String),
+{
+    ensure_vm_awake_and_get_ip_impl(custom_vmrun, vm, cancel, &mut on_progress)
+}
+
+fn ensure_vm_awake_and_get_ip_impl(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: &mut dyn FnMut(String),
+) -> Result<String, String> {
+    let is_cancelled = || {
+        cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    };
+
+    if !Path::new(&vm.vmx_path).exists() {
+        return Err(format!("虚拟机配置文件不存在：{}", vm.vmx_path));
+    }
+
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)
+        .ok_or_else(|| "未找到 VMware vmrun.exe，请确认已安装 VMware Workstation 或 Player".to_string())?;
+
+    // 进入唤醒循环前单次预读取 .vmx 网卡 MAC，避免循环内反复读盘
+    let vm_macs = read_vmx_meta(&vm.vmx_path)
+        .map(|m| m.macs)
+        .unwrap_or_default();
+
+    // 1. 先核实本机是否已在运行，杜绝停机时旧 IP 漂移连到别的虚拟机
+    let running = list_running_vmx(&vmrun, drv);
+    let already_running = running.contains(&normalize_vmx_key(&vm.vmx_path));
+
+    if already_running {
+        if let Some(live_ip) =
+            query_guest_ip_with_macs(&vmrun, drv, &vm.vmx_path, Some(vm_macs.as_slice()))
+        {
+            if is_tcp_open(&live_ip, vm.rdp_port, 500) {
+                return Ok(live_ip);
+            }
+        }
+    } else {
+        if is_cancelled() {
+            return Err("已取消启动".into());
+        }
+        on_progress(format!(
+            "正在{}唤醒虚拟机「{}」...",
+            if vm.headless_wake { "后台无头" } else { "前台窗口" },
+            vm.name
+        ));
+        let mode = if vm.headless_wake { "nogui" } else { "gui" };
+        let mut cmd = vmrun_base_cmd(&vmrun, drv);
+        cmd.args(["start", &vm.vmx_path, mode]);
+        let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(45))?;
+        if !ok {
+            return Err(format!("VMware 启动失败: {}", format_cmd_error(&stdout, &stderr)));
+        }
+    }
+
+    // 2. 轮询获取最新 Guest IP 并等待自定义 RDP 端口就绪
+    let effective_secs = vm.effective_wake_timeout_secs();
+    let timeout = Duration::from_secs(effective_secs as u64);
+    let start = Instant::now();
+    let mut current_ip = String::new();
+    let last_ip_clean = vm.last_ip.trim().to_string();
+
+    while start.elapsed() < timeout {
+        if is_cancelled() {
+            return Err("已取消唤醒等待".into());
+        }
+        if let Some(ip) = query_guest_ip_via_vmrun(&vmrun, drv, &vm.vmx_path) {
+            current_ip = ip;
+        } else {
+            let arp_ip = if !vm_macs.is_empty() {
+                let rows = read_host_arp_entries();
+                lookup_ip_by_macs(&vm_macs, &rows)
+            } else {
+                None
+            };
+
+            if let Some(ip) = arp_ip {
+                current_ip = ip;
+            } else if start.elapsed() >= Duration::from_secs(4)
+                && is_usable_guest_ipv4(&last_ip_clean)
+                && is_tcp_open(&last_ip_clean, vm.rdp_port, 500)
+            {
+                if vm_macs.is_empty() {
+                    current_ip = last_ip_clean.clone();
+                } else {
+                    // 探测端口可能刷新宿主机内核 ARP 缓存；拉取新鲜 ARP 快照做 MAC 匹配与冲突核验
+                    let rows = read_host_arp_entries();
+                    if let Some(verified) = lookup_ip_by_macs(&vm_macs, &rows) {
+                        current_ip = verified;
+                    } else if !arp_ip_conflicts_with_macs(&vm_macs, &rows, &last_ip_clean) {
+                        current_ip = last_ip_clean.clone();
+                    }
+                }
+            }
+        }
+        if !current_ip.is_empty() && is_tcp_open(&current_ip, vm.rdp_port, 700) {
+            thread::sleep(Duration::from_millis(500));
+            return Ok(current_ip);
+        }
+        on_progress(format!(
+            "等待「{}」网络与 RDP({}) 就绪 ({}/{}s) IP: {}...",
+            vm.name,
+            vm.rdp_port,
+            start.elapsed().as_secs().min(effective_secs as u64),
+            effective_secs,
+            if current_ip.is_empty() {
+                "获取中"
+            } else {
+                &current_ip
+            }
+        ));
+        thread::sleep(Duration::from_millis(1000));
+    }
+
+    Err(format!(
+        "等待虚拟机「{}」就绪超时（{}s），请检查 VMware Tools 运行状态与防火墙 TCP {} 端口。",
+        vm.name, effective_secs, vm.rdp_port
+    ))
+}
+
+/// 开机后后台静默等待 Guest IP 就绪（最多 45 秒，拿到立刻返回，供 UI 异步刷新 IP）
+pub fn wait_for_guest_ip_after_boot(custom_vmrun: &str, vmx_path: &str) -> Option<String> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
+    let vm_macs = read_vmx_meta(vmx_path).map(|m| m.macs).unwrap_or_default();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(45) {
+        if let Some(ip) = query_guest_ip_with_macs(&vmrun, drv, vmx_path, Some(vm_macs.as_slice())) {
+            return Some(ip);
+        }
+        thread::sleep(Duration::from_secs(3));
+    }
+    None
+}
+
+/// 虚拟机电源操作类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmPowerAction {
+    StartHeadless,
+    StartGui,
+    Suspend,
+    ShutdownSoft,
+    PowerOffHard,
+    Restart,
+}
+
+impl VmPowerAction {
+    /// 电源动作执行成功后的预期虚拟机运行态（由主程序与系统托盘共同复用）
+    pub fn next_run_state(self) -> VmRunState {
+        match self {
+            VmPowerAction::StartHeadless | VmPowerAction::StartGui | VmPowerAction::Restart => {
+                VmRunState::Running
+            }
+            VmPowerAction::Suspend => VmRunState::Suspended,
+            VmPowerAction::ShutdownSoft | VmPowerAction::PowerOffHard => VmRunState::Stopped,
+        }
+    }
+}
+
+/// 快速开关/挂起/重启 VMware 虚拟机（带超时与 Workstation/Player 自适配）
+pub fn vm_power_control(
+    custom_vmrun: &str,
+    vmx_path: &str,
+    action: VmPowerAction,
+) -> Result<String, String> {
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun).ok_or_else(|| {
+        tr(
+            "未找到 VMware vmrun.exe，请确认已安装 VMware Workstation 或 Player",
+            "vmrun.exe not found. Please verify VMware Workstation or Player is installed.",
+        )
+        .to_string()
+    })?;
+
+    let (args, ok_msg): ([&str; 3], &str) = match action {
+        VmPowerAction::StartHeadless => (
+            ["start", vmx_path, "nogui"],
+            tr(
+                "已后台无头启动虚拟机，正在等待获取 IP...",
+                "Started VM headless, waiting for guest IP...",
+            ),
+        ),
+        VmPowerAction::StartGui => (
+            ["start", vmx_path, "gui"],
+            tr(
+                "已前台窗口启动虚拟机，正在等待获取 IP...",
+                "Started VM in window, waiting for guest IP...",
+            ),
+        ),
+        VmPowerAction::Suspend => (
+            ["suspend", vmx_path, "soft"],
+            tr("已挂起虚拟机", "VM suspended"),
+        ),
+        VmPowerAction::ShutdownSoft => (
+            ["stop", vmx_path, "soft"],
+            tr("已发送安全关机指令", "Graceful shutdown command sent"),
+        ),
+        VmPowerAction::PowerOffHard => (
+            ["stop", vmx_path, "hard"],
+            tr("已强制关闭虚拟机电源", "VM powered off forcefully"),
+        ),
+        VmPowerAction::Restart => (
+            ["reset", vmx_path, "soft"],
+            tr(
+                "已发送重启指令，正在等待网络恢复...",
+                "Restart command sent, waiting for network...",
+            ),
+        ),
+    };
+
+    let mut cmd = vmrun_base_cmd(&vmrun, drv);
+    cmd.args(args);
+    let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(60))?;
+    if !ok {
+        return Err(format!(
+            "{}: {}",
+            tr("电源操作失败", "Power action failed"),
+            format_cmd_error(&stdout, &stderr)
+        ));
+    }
+    Ok(ok_msg.to_string())
+}
+
+/// 底层核心管线：通过 `vmrun` 静默下发临时 `.ps1` 到虚拟机执行、拉回结果并彻底清理宿主机与虚拟机临时文件
+fn run_guest_ps_and_fetch(
+    custom_vmrun: &str,
+    vm: &VmRecord,
+    ps_script: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    if vm.username.trim().is_empty() {
+        return Err("请先填写虚拟机的 Windows 管理员用户名（用于 VMware Tools 免客户端直通）".into());
+    }
+    if vm.password.is_empty() {
+        return Err(
+            "请先在「设置」填写虚拟机管理员密码（VMware Tools 默认禁止空密码直通）".into(),
+        );
+    }
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)
+        .ok_or_else(|| "未找到 VMware vmrun.exe，请确认本机已安装 VMware Workstation 或 Player".to_string())?;
+
+    let stamp = &uuid::Uuid::new_v4().to_string()[..8];
+    let host_ps = std::env::temp_dir().join(format!("vmra_{}.ps1", stamp));
+    let host_out = std::env::temp_dir().join(format!("vmra_{}.json", stamp));
+    let guest_ps = format!(r"C:\Windows\Temp\vmra_{}.ps1", stamp);
+    let guest_out = format!(r"C:\Windows\Temp\vmra_{}.json", stamp);
+
+    let wrapped_script = format!(
+        "$VMRA_OUT = '{}'\n{}\ntry {{\n{}\n}} finally {{\nRemove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue\n}}\n",
+        guest_out, PS_GUEST_PRELUDE, ps_script, guest_ps
+    );
+    write_utf8_bom_file(&host_ps, &wrapped_script)?;
+
+    let mut copy_in_cmd = vmrun_guest_cmd(&vmrun, drv, vm);
+    copy_in_cmd.args([
+        "CopyFileFromHostToGuest",
+        &vm.vmx_path,
+        &host_ps.to_string_lossy(),
+        &guest_ps,
+    ]);
+    let copy_in_res = run_cmd_with_timeout(&mut copy_in_cmd, Duration::from_secs(25));
+    let _ = fs::remove_file(&host_ps);
+
+    let (ok_in, out_in, err_in) = copy_in_res?;
+    if !ok_in {
+        return Err(format!(
+            "无法直通虚拟机（请确认虚拟机已开机、已安装 VMware Tools 且账号密码正确）：{}",
+            format_cmd_error(&out_in, &err_in)
+        ));
+    }
+
+    let mut run_cmd = vmrun_guest_cmd(&vmrun, drv, vm);
+    run_cmd.args([
+        "runProgramInGuest",
+        &vm.vmx_path,
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        &guest_ps,
+    ]);
+
+    let (ok_run, out_run, err_run) = match run_cmd_with_timeout(&mut run_cmd, timeout) {
+        Ok(res) => res,
+        Err(e) => {
+            cleanup_guest_file(&vmrun, drv, vm, &guest_ps);
+            cleanup_guest_file(&vmrun, drv, vm, &guest_out);
+            return Err(e);
+        }
+    };
+    if !ok_run {
+        cleanup_guest_file(&vmrun, drv, vm, &guest_ps);
+        cleanup_guest_file(&vmrun, drv, vm, &guest_out);
+        return Err(if i18n::is_en() {
+            format!(
+                "Guest script execution failed (if UAC is enabled, use built-in Administrator or set LocalAccountTokenFilterPolicy=1): {}",
+                format_cmd_error(&out_run, &err_run)
+            )
+        } else {
+            format!(
+                "虚拟机内脚本执行失败（若开启了 UAC 请改用内置 Administrator 或开启 LocalAccountTokenFilterPolicy）：{}",
+                format_cmd_error(&out_run, &err_run)
+            )
+        });
+    }
+
+    let mut copy_out_cmd = vmrun_guest_cmd(&vmrun, drv, vm);
+    copy_out_cmd.args([
+        "CopyFileFromGuestToHost",
+        &vm.vmx_path,
+        &guest_out,
+        &host_out.to_string_lossy(),
+    ]);
+    let copy_out_res = run_cmd_with_timeout(&mut copy_out_cmd, Duration::from_secs(25));
+    cleanup_guest_file(&vmrun, drv, vm, &guest_out);
+
+    let (ok_out, out_out, err_out) = copy_out_res?;
+    if !ok_out {
+        let _ = fs::remove_file(&host_out);
+        return Err(format!(
+            "未能从虚拟机拉取执行结果：{}",
+            format_cmd_error(&out_out, &err_out)
+        ));
+    }
+
+    let content = fs::read_to_string(&host_out).unwrap_or_default();
+    let _ = fs::remove_file(&host_out);
+    Ok(content.trim_start_matches('\u{feff}').trim().to_string())
+}
+
+fn cleanup_guest_file(vmrun: &str, drv: &str, vm: &VmRecord, guest_path: &str) {
+    let mut del_cmd = vmrun_guest_cmd(vmrun, drv, vm);
+    del_cmd.args(["deleteFileInGuest", &vm.vmx_path, guest_path]);
+    let _ = run_cmd_with_timeout(&mut del_cmd, Duration::from_secs(10));
+}
+
+fn parse_json_array<T: serde::de::DeserializeOwned>(raw: &str) -> Result<Vec<T>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<T>>(trimmed).map_err(|e| format!("解析 JSON 列表失败: {}", e))
+    } else {
+        let single =
+            serde_json::from_str::<T>(trimmed).map_err(|e| format!("解析 JSON 对象失败: {}", e))?;
+        Ok(vec![single])
+    }
+}
+
+fn is_tcp_open(host: &str, port: u16, timeout_ms: u64) -> bool {
+    let Ok(addrs) = format!("{}:{}", host.trim(), port).to_socket_addrs() else {
+        return false;
+    };
+    let timeout = Duration::from_millis(timeout_ms);
+    for a in addrs {
+        if TcpStream::connect_timeout(&a, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_vmrun_list_output(stdout: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in stdout.lines().skip(1) {
+        let s = line.trim();
+        if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".vmx") {
+            set.insert(normalize_vmx_key(s));
+        }
+    }
+    set
+}
+
+fn list_running_vmx(vmrun: &str, drv: &str) -> HashSet<String> {
+    let mut cmd = vmrun_base_cmd(vmrun, drv);
+    cmd.arg("list");
+    if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(10)) {
+        parse_vmrun_list_output(&stdout)
+    } else {
+        HashSet::new()
+    }
+}
+
+/// 判断是否为有效的可直连客户机 IPv4（排除回环、APIPA 169.254.x.x、组播与全零地址）
+fn is_usable_guest_ipv4(raw: &str) -> bool {
+    let Ok(addr) = raw.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    !addr.is_unspecified()
+        && !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+}
+
+fn query_guest_ip_via_vmrun(vmrun: &str, drv: &str, vmx_path: &str) -> Option<String> {
+    // 1. 原生 getGuestIPAddress
+    {
+        let mut cmd = vmrun_base_cmd(vmrun, drv);
+        cmd.args(["getGuestIPAddress", vmx_path]);
+        if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5)) {
+            let ip = stdout.trim();
+            if is_usable_guest_ipv4(ip) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+
+    // 2. 无头模式直读 guestVar ip
+    {
+        let mut cmd = vmrun_base_cmd(vmrun, drv);
+        cmd.args(["readVariable", vmx_path, "guestVar", "ip"]);
+        if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5)) {
+            for line in stdout.lines() {
+                let ip = line.trim();
+                if is_usable_guest_ipv4(ip) {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 三级无头兼容精准 IP 探测（支持传入已预读 MAC 避免重复读盘）
+fn query_guest_ip_with_macs(
+    vmrun: &str,
+    drv: &str,
+    vmx_path: &str,
+    preloaded_macs: Option<&[String]>,
+) -> Option<String> {
+    if let Some(ip) = query_guest_ip_via_vmrun(vmrun, drv, vmx_path) {
+        return Some(ip);
+    }
+    let owned_macs;
+    let macs = match preloaded_macs {
+        Some(m) => m,
+        None => {
+            owned_macs = read_vmx_meta(vmx_path).map(|m| m.macs).unwrap_or_default();
+            owned_macs.as_slice()
+        }
+    };
+    if macs.is_empty() {
+        return None;
+    }
+    let arp_rows = read_host_arp_entries();
+    lookup_ip_by_macs(macs, &arp_rows)
+}
+
+fn normalize_mac(raw: &str) -> Option<String> {
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() == 12 {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+fn parse_arp_table(stdout: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let mut iter = line.split_whitespace();
+        let (Some(ip), Some(mac_raw)) = (iter.next(), iter.next()) else {
+            continue;
+        };
+        if is_usable_guest_ipv4(ip) {
+            if let Some(mac) = normalize_mac(mac_raw) {
+                rows.push((ip.to_string(), mac));
+            }
+        }
+    }
+    rows
+}
+
+fn read_host_arp_entries() -> Vec<(String, String)> {
+    let mut cmd = Command::new("arp");
+    cmd.arg("-a").creation_flags(win_api::CREATE_NO_WINDOW);
+    if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(4)) {
+        parse_arp_table(&stdout)
+    } else {
+        Vec::new()
+    }
+}
+
+fn lookup_ip_by_macs(vm_macs: &[String], arp_rows: &[(String, String)]) -> Option<String> {
+    for (ip, mac) in arp_rows {
+        if vm_macs.iter().any(|m| m == mac) {
+            return Some(ip.clone());
+        }
+    }
+    None
+}
+
+/// 若 ARP 表中该 IP 明确对应到别的 MAC 地址，说明发生了 IP 漂移，严禁错连
+fn arp_ip_conflicts_with_macs(
+    vm_macs: &[String],
+    arp_rows: &[(String, String)],
+    candidate_ip: &str,
+) -> bool {
+    if vm_macs.is_empty() {
+        return false;
+    }
+    arp_rows
+        .iter()
+        .any(|(ip, mac)| ip == candidate_ip && !vm_macs.iter().any(|m| m == mac))
+}
+
+fn parse_inventory_vmls_text(text: &str) -> Vec<(String, Option<String>)> {
+    let mut cfgs: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"');
+            if v.is_empty() {
+                continue;
+            }
+            if let Some(p) = k.strip_suffix(".config") {
+                cfgs.insert(p.to_string(), v.to_string());
+            } else if let Some(p) = k.strip_suffix(".displayName") {
+                names.insert(p.to_string(), v.to_string());
+            }
+        }
+    }
+    cfgs.into_iter()
+        .map(|(p, vmx)| {
+            let name = names.remove(&p);
+            (vmx, name)
+        })
+        .collect()
+}
+
+fn parse_preferences_ini_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("pref.mruVM") && l.contains(".filename") {
+            if let Some((_, v)) = l.split_once('=') {
+                let vmx = v.trim().trim_matches('"');
+                if vmx.len() >= 4 && vmx[vmx.len() - 4..].eq_ignore_ascii_case(".vmx") {
+                    out.push(vmx.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_vmware_inventory() -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return out;
+    };
+    let dir = PathBuf::from(appdata).join("VMware");
+
+    if let Ok(text) = win_api::read_text_auto_encoding(&dir.join("inventory.vmls")) {
+        for (vmx, name) in parse_inventory_vmls_text(&text) {
+            if Path::new(&vmx).exists() {
+                out.push((vmx, name));
+            }
+        }
+    }
+
+    if let Ok(text) = win_api::read_text_auto_encoding(&dir.join("preferences.ini")) {
+        for vmx in parse_preferences_ini_text(&text) {
+            if Path::new(&vmx).exists() {
+                out.push((vmx, None));
+            }
+        }
+    }
+
+    out
+}
+
+fn fallback_vm_name(vmx: &str) -> String {
+    Path::new(vmx)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("VMware VM")
+        .to_string()
+}
+
+/// 精准识别 VMware guestOS 标签与是否为 Windows（优先识别 Server 避免 windows9srv 误判为 Win10）
+fn friendly_os(raw: &str) -> (String, bool) {
+    let l = raw.to_ascii_lowercase();
+    if l.contains("darwin") || l.contains("macos") {
+        ("macOS (非Windows)".into(), false)
+    } else if l.starts_with("win") {
+        if l.contains("srv") || l.contains("server") || l.contains("longhorn") || l.contains("net") {
+            ("WinServer".into(), true)
+        } else if l.contains("windows11") {
+            ("Win11".into(), true)
+        } else if l.contains("windows9") || l.contains("windows10") {
+            ("Win10".into(), true)
+        } else if l.contains("windows8") {
+            ("Win8".into(), true)
+        } else if l.contains("windows7") {
+            ("Win7".into(), true)
+        } else {
+            ("Windows".into(), true)
+        }
+    } else if l.contains("ubuntu") {
+        ("Ubuntu (非Windows)".into(), false)
+    } else if l.contains("linux")
+        || l.contains("debian")
+        || l.contains("centos")
+        || l.contains("fedora")
+        || l.contains("rhel")
+        || l.contains("suse")
+        || l.contains("arch")
+    {
+        ("Linux (非Windows)".into(), false)
+    } else {
+        (format!("{} (非Windows)", raw), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detect_vm_run_state(vmx_path: &str, running_set: &HashSet<String>) -> VmRunState {
+        let meta = read_vmx_meta(vmx_path);
+        detect_vm_run_state_with_meta(vmx_path, running_set, meta.as_ref())
+    }
+
+    #[test]
+    fn test_friendly_os_classification() {
+        assert_eq!(friendly_os("windows9srv-64"), ("WinServer".into(), true));
+        assert_eq!(friendly_os("windows2019srv-64"), ("WinServer".into(), true));
+        assert_eq!(friendly_os("windows11-64"), ("Win11".into(), true));
+        assert_eq!(friendly_os("windows9-64"), ("Win10".into(), true));
+        assert_eq!(friendly_os("windows7-64"), ("Win7".into(), true));
+        assert_eq!(friendly_os("ubuntu-64").1, false);
+        assert_eq!(friendly_os("darwin21-64").1, false);
+        assert_eq!(friendly_os("centos8-64").1, false);
+    }
+
+    #[test]
+    fn test_normalize_vmx_key_and_driver_classify() {
+        assert_eq!(
+            normalize_vmx_key(r#"\\?\D:/VMs/Win10/Win10.vmx"#),
+            normalize_vmx_key(r"d:\vms\win10\win10.vmx")
+        );
+        let mut reuse = String::from("old");
+        normalize_vmx_key_into(r#"  "C:/VM/A.vmx"  "#, &mut reuse);
+        assert_eq!(reuse, r"c:\vm\a.vmx");
+
+        assert_eq!(
+            classify_vmrun_driver(r"C:\Program Files (x86)\VMware\VMware Player\vmrun.exe"),
+            "player"
+        );
+        assert_eq!(
+            classify_vmrun_driver(r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe"),
+            "ws"
+        );
+    }
+
+    #[test]
+    fn test_parse_vmx_inventory_list_arp_conflict_and_sort() {
+        let vmx_txt = r#"
+displayName = "Office Win11"
+guestOS = "windows11-64"
+checkpoint.vmState = "Office.vmss"
+ethernet0.address = "00:50:56:3B:AD:B5"
+ethernet1.generatedAddress = "00:0c:29:7b:33:b0"
+"#;
+        let meta = parse_vmx_text(vmx_txt);
+        assert_eq!(meta.display_name.as_deref(), Some("Office Win11"));
+        assert_eq!(meta.guest_os.as_deref(), Some("windows11-64"));
+        assert_eq!(meta.checkpoint_vm_state.as_deref(), Some("Office.vmss"));
+        assert_eq!(meta.macs.len(), 2);
+
+        let inv_txt = r#"
+vmlist1.config = "D:\VMs\A\A.vmx"
+vmlist1.displayName = "VM-A"
+vmlist2.config = "D:\VMs\B\B.vmx"
+"#;
+        let inv = parse_inventory_vmls_text(inv_txt);
+        assert_eq!(inv.len(), 2);
+        assert!(inv.iter().any(|(p, n)| p == r"D:\VMs\A\A.vmx" && n.as_deref() == Some("VM-A")));
+
+        let pref_txt = r#"
+pref.mruVM0.filename = "D:\VMs\C\C.vmx"
+pref.mruVM1.filename = "D:\not_a_vm.txt"
+"#;
+        assert_eq!(parse_preferences_ini_text(pref_txt), vec![r"D:\VMs\C\C.vmx"]);
+
+        let list_out = "Total running VMs: 2\nD:\\VMs\\A\\A.vmx\nD:\\VMs\\B\\B.VMX\n";
+        let run = parse_vmrun_list_output(list_out);
+        assert_eq!(run.len(), 2);
+        assert!(run.contains(r"d:\vms\b\b.vmx"));
+
+        let arp_rows = vec![
+            ("192.168.1.10".into(), "0050563badb5".into()),
+            ("192.168.1.20".into(), "aabbccddeeff".into()),
+        ];
+        assert!(!arp_ip_conflicts_with_macs(&meta.macs, &arp_rows, "192.168.1.10"));
+        assert!(arp_ip_conflicts_with_macs(&meta.macs, &arp_rows, "192.168.1.20"));
+        assert!(!arp_ip_conflicts_with_macs(&[], &arp_rows, "192.168.1.20"));
+
+        let mut scanned = vec![
+            ScannedVm {
+                name: "B".into(),
+                vmx_path: "".into(),
+                os_label: "".into(),
+                is_windows: true,
+                run_state: VmRunState::Stopped,
+                guest_ip: "".into(),
+            },
+            ScannedVm {
+                name: "Linux".into(),
+                vmx_path: "".into(),
+                os_label: "".into(),
+                is_windows: false,
+                run_state: VmRunState::Running,
+                guest_ip: "".into(),
+            },
+            ScannedVm {
+                name: "Win".into(),
+                vmx_path: "".into(),
+                os_label: "".into(),
+                is_windows: true,
+                run_state: VmRunState::Running,
+                guest_ip: "".into(),
+            },
+        ];
+        sort_scanned_vms(&mut scanned);
+        assert_eq!(scanned[0].name, "Win");
+        assert_eq!(scanned[1].name, "Linux");
+        assert_eq!(scanned[2].name, "B");
+    }
+
+    #[test]
+    fn test_delete_script_validation_and_publish_outcome_mapping() {
+        assert!(build_delete_apps_ps_script(&["bad$(id)".into()]).is_err());
+        let ok_s = build_delete_apps_ps_script(&["App_1".into()]).unwrap();
+        assert!(ok_s.contains("Join-Path $base 'App_1'"));
+
+        let apps = vec![
+            PublishedApp {
+                alias: "A".into(),
+                name: "App A".into(),
+                path: r"C:\a.exe".into(),
+                icon_png_b64: None,
+                pinned: false,
+                last_launched_ts: 0,
+                cmdline: String::new(),
+            },
+            PublishedApp {
+                alias: "B".into(),
+                name: "App B".into(),
+                path: r"C:\b.exe".into(),
+                icon_png_b64: None,
+                pinned: false,
+                last_launched_ts: 0,
+                cmdline: String::new(),
+            },
+        ];
+        let resp = vec![
+            PublishRespItem {
+                alias: "A".into(),
+                exists: false,
+                icon_png_b64: None,
+            },
+            PublishRespItem {
+                alias: "B".into(),
+                exists: true,
+                icon_png_b64: Some("png_b64".into()),
+            },
+        ];
+        let outcome = map_publish_outcome(&apps, resp);
+        assert_eq!(outcome.missing_paths, vec![r"C:\a.exe"]);
+        assert_eq!(outcome.extracted_icons.get("B").map(String::as_str), Some("png_b64"));
+    }
+
+    #[test]
+    fn test_parse_json_array_variants() {
+        let empty: Vec<HealthItem> = parse_json_array("").unwrap();
+        assert!(empty.is_empty());
+        let null_v: Vec<HealthItem> = parse_json_array("null").unwrap();
+        assert!(null_v.is_empty());
+        let single: Vec<HealthItem> =
+            parse_json_array(r#"{"key":"os","title":"OS","level":"ok","detail":"Win11"}"#)
+                .unwrap();
+        assert_eq!(single.len(), 1);
+        let arr: Vec<HealthItem> =
+            parse_json_array(r#"[{"key":"a","title":"A","level":"ok","detail":"1"}]"#).unwrap();
+        assert_eq!(arr.len(), 1);
+    }
+
+    #[test]
+    fn test_ps2_json_helper_executes_on_powershell() {
+        let ps = format!(
+            "{}\n$obj = @(@{{ name = '微信 \"测试\"'; path = 'C:\\Program Files\\App.exe'; ok = $true; n = 3389; empty = $null }})\nWrite-Output (ConvertTo-VmraJson $obj)",
+            PS_GUEST_PRELUDE
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-Command", &ps])
+            .creation_flags(win_api::CREATE_NO_WINDOW);
+        let (ok, stdout, stderr) =
+            run_cmd_with_timeout(&mut cmd, Duration::from_secs(15)).expect("PowerShell 应成功执行");
+        assert!(ok, "stderr: {}", stderr);
+        let parsed: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("输出应为合法 JSON");
+        assert!(parsed.is_array());
+        assert_eq!(parsed[0]["path"], r"C:\Program Files\App.exe");
+        assert_eq!(parsed[0]["ok"], true);
+        assert_eq!(parsed[0]["n"], 3389);
+        assert!(parsed[0]["empty"].is_null());
+    }
+
+    #[test]
+    fn test_detect_vm_run_state_four_states() {
+        let dir = std::env::temp_dir().join(format!("vmra_state_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let vmx = dir.join("TestWin10.vmx");
+        let vmss = dir.join("TestWin10.vmss");
+        let vmx_str = vmx.to_string_lossy().to_string();
+
+        let empty_run = HashSet::new();
+        assert_eq!(detect_vm_run_state(&vmx_str, &empty_run), VmRunState::Missing);
+
+        fs::write(&vmx, "displayName = \"Win10\"\nguestOS = \"windows9-64\"\n").unwrap();
+        assert_eq!(detect_vm_run_state(&vmx_str, &empty_run), VmRunState::Stopped);
+
+        fs::write(
+            &vmx,
+            "displayName = \"Win10\"\ncheckpoint.vmState = \"TestWin10.vmss\"\n",
+        )
+        .unwrap();
+        fs::write(&vmss, b"dummy").unwrap();
+        assert_eq!(
+            detect_vm_run_state(&vmx_str, &empty_run),
+            VmRunState::Suspended
+        );
+
+        let mut run_set = HashSet::new();
+        run_set.insert(normalize_vmx_key(&vmx_str));
+        assert_eq!(detect_vm_run_state(&vmx_str, &run_set), VmRunState::Running);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_usable_guest_ipv4_and_arp_mac_lookup() {
+        assert!(is_usable_guest_ipv4("192.168.184.129"));
+        assert!(is_usable_guest_ipv4("10.0.0.15"));
+        assert!(!is_usable_guest_ipv4("127.0.0.1"));
+        assert!(!is_usable_guest_ipv4("169.254.12.34"));
+        assert!(!is_usable_guest_ipv4("0.0.0.0"));
+        assert!(!is_usable_guest_ipv4("255.255.255.255"));
+        assert!(!is_usable_guest_ipv4("Error: Tools not running"));
+
+        let vmx_text = r#"
+ethernet0.present = "TRUE"
+ethernet0.addressType = "static"
+ethernet0.address = "00:50:56:3B:AD:B5"
+ethernet1.generatedAddress = "00:0c:29:7b:33:b0"
+"#;
+        let macs = parse_vmx_text(vmx_text).macs;
+        assert_eq!(macs.len(), 2);
+
+        let arp_sample = r#"
+Interface: 192.168.184.1 --- 0x13
+  Internet Address      Physical Address      Type
+  192.168.184.129       00-50-56-3b-ad-b5     dynamic
+  192.168.184.254       00-50-56-fc-9e-20     dynamic
+  192.168.184.255       ff-ff-ff-ff-ff-ff     static
+"#;
+        let rows = parse_arp_table(arp_sample);
+        assert_eq!(
+            lookup_ip_by_macs(&macs, &rows).as_deref(),
+            Some("192.168.184.129")
+        );
+    }
+
+    #[test]
+    fn test_publish_script_preserves_existing_registry_apps() {
+        let test_base = format!(
+            r"HKCU:\Software\VMRA_PublishRegTest_{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+        let app_a = PublishedApp {
+            alias: "AppA".into(),
+            name: "App A".into(),
+            path: r"C:\Windows\notepad.exe".into(),
+            icon_png_b64: Some("dummy".into()),
+            pinned: false,
+            last_launched_ts: 0,
+            cmdline: String::new(),
+        };
+        let app_b = PublishedApp {
+            alias: "AppB".into(),
+            name: "App B".into(),
+            path: r"C:\Windows\regedit.exe".into(),
+            icon_png_b64: Some("dummy".into()),
+            pinned: false,
+            last_launched_ts: 0,
+            cmdline: String::new(),
+        };
+
+        let empty_skip = HashSet::new();
+        let s1 = build_publish_apps_ps_script(&test_base, &[app_a], &empty_skip);
+        let s2 = build_publish_apps_ps_script(&test_base, &[app_b], &empty_skip);
+        let out_file = std::env::temp_dir().join(format!(
+            "vmra_regtest_{}.json",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        let ps_file = std::env::temp_dir().join(format!(
+            "vmra_regtest_{}.ps1",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+
+        let combined = format!(
+            "$VMRA_OUT = '{}'\n{}\ntry {{\n{}\n{}\n$names = (Get-ChildItem -LiteralPath '{}\\Applications' | ForEach-Object {{ $_.PSChildName }}) | Sort-Object\nWrite-Output ($names -join ',')\n}} finally {{\nRemove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue\n}}\n",
+            ps_single_quote_escape(&out_file.to_string_lossy()),
+            PS_GUEST_PRELUDE,
+            s1,
+            s2,
+            test_base,
+            test_base,
+        );
+        write_utf8_bom_file(&ps_file, &combined).unwrap();
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ps_file.to_string_lossy(),
+        ])
+        .creation_flags(win_api::CREATE_NO_WINDOW);
+
+        let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(15)).unwrap();
+        let _ = fs::remove_file(&ps_file);
+        let _ = fs::remove_file(&out_file);
+        assert!(ok, "PowerShell 注册表测试失败: {} {}", stdout, stderr);
+        assert_eq!(
+            stdout.trim(),
+            "AppA,AppB",
+            "第二次添加 AppB 后必须同时保留旧应用 AppA"
+        );
+    }
+
+    #[test]
+    fn test_scan_candidates_script_discovers_explorer_and_apps() {
+        let out_file = std::env::temp_dir().join(format!(
+            "vmra_scan_test_{}.json",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        let ps_file = std::env::temp_dir().join(format!(
+            "vmra_scan_test_{}.ps1",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        let wrapped = format!(
+            "$VMRA_OUT = '{}'\n{}\n{}\n",
+            ps_single_quote_escape(&out_file.to_string_lossy()),
+            PS_GUEST_PRELUDE,
+            build_scan_candidates_ps_script()
+        );
+        write_utf8_bom_file(&ps_file, &wrapped).unwrap();
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ps_file.to_string_lossy(),
+        ])
+        .creation_flags(win_api::CREATE_NO_WINDOW);
+
+        let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(45)).unwrap();
+        let raw = fs::read_to_string(&out_file).unwrap_or_default();
+        let _ = fs::remove_file(&ps_file);
+        let _ = fs::remove_file(&out_file);
+
+        assert!(ok, "扫描脚本执行失败: {} {}", stdout, stderr);
+        let parsed: RawScanPayload =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).expect("扫描 JSON 解析失败");
+        assert!(
+            parsed.items.len() >= 10,
+            "扫描应发现至少 10 个内置工具与已装软件，实际: {}",
+            parsed.items.len()
+        );
+
+        let explorer = parsed
+            .items
+            .iter()
+            .find(|c| c.path.to_lowercase().ends_with("\\explorer.exe"))
+            .expect("扫描结果必须包含文件资源管理器 (explorer.exe)");
+        assert!(
+            explorer.cmdline.contains("20D04FE0-3AEA-1069-A2D8-08002B30309D"),
+            "资源管理器应附带「此电脑」独立窗口参数，实际: {}",
+            explorer.cmdline
+        );
+
+        let mut uniq = HashSet::new();
+        for it in &parsed.items {
+            let k = format!("{}|{}", it.path.to_lowercase(), it.cmdline.trim().to_lowercase());
+            assert!(uniq.insert(k), "不应存在重复的扫描候选: {}", it.path);
+        }
+    }
+}

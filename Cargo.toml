@@ -1,0 +1,29 @@
+[package]
+name = "vmware-remoteapp"
+version = "1.0.0"
+edition = "2021"
+description = "Single-host, zero-guest-agent VMware RemoteApp studio and launcher for Windows (Win7–Win11 / Server)"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/xxblog/vmware-remoteapp"
+homepage = "https://github.com/xxblog/vmware-remoteapp"
+keywords = ["vmware", "remoteapp", "rdp", "windows", "launcher"]
+categories = ["gui", "os::windows-apis", "virtualization"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.10", features = ["v4"] }
+base64 = "0.22"
+eframe = { version = "0.29", default-features = false, features = ["glow"] }
+egui = { version = "0.29", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+winreg = "0.52"
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -1,0 +1,688 @@
+#![windows_subsystem = "windows"]
+
+mod app;
+mod i18n;
+mod model;
+mod proc_util;
+mod rdp_engine;
+mod store;
+mod tray;
+mod tray_menu;
+mod ui;
+mod vmware_bridge;
+mod win_api;
+
+use app::VmraCompanionApp;
+use eframe::egui;
+use i18n::tr;
+use model::{now_unix_secs, AppStore, PublishedApp, VmRecord};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use ui::theme::{
+    apply_command_theme, attach_command_window_cloak, draw_app_placeholder_icon, draw_icon,
+    draw_shimmer_bar, generate_window_icon, load_png_texture, primary_btn, secondary_btn, CmdIcon,
+    CmdPalette,
+};
+use win_api::{
+    activate_existing_window_by_title, set_current_process_aumid, SingleInstanceGuard,
+    StartupWindowCloak,
+};
+
+const MAIN_WINDOW_TITLE: &str = "VMware RemoteApp Studio";
+const MAIN_AUMID: &str = "VMwareRemoteApp.Studio.Main";
+const MAIN_SINGLETON_MUTEX: &str = r"Local\VMwareRemoteAppStudio_MainSingleton";
+const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = store::crash_log_path();
+        let truncate = std::fs::metadata(&log_path)
+            .map(|m| m.len() >= MAX_CRASH_LOG_BYTES)
+            .unwrap_or(false);
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if truncate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        if let Ok(mut f) = opts.open(&log_path) {
+            let _ = writeln!(f, "=== CRASH ts={} ===", now_unix_secs());
+            let _ = writeln!(f, "{}", info);
+        }
+    }));
+}
+
+enum CliTarget {
+    RemoteApp { vm_id: String, alias: String },
+    FullDesktop { vm_id: String },
+}
+
+fn parse_cli_target() -> Option<CliTarget> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 4 && args[1].eq_ignore_ascii_case("--launch") {
+        return Some(CliTarget::RemoteApp {
+            vm_id: args[2].clone(),
+            alias: args[3].clone(),
+        });
+    }
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--desktop") {
+        return Some(CliTarget::FullDesktop {
+            vm_id: args[2].clone(),
+        });
+    }
+    None
+}
+
+enum CliWorkerEvent {
+    Progress(String),
+    Done(Result<String, String>),
+}
+
+/// 桌面快捷方式动态唤醒极简进度浮窗（仅当虚拟机未开机或出错时才显示，已开机则零闪烁秒开）
+struct CliLauncherApp {
+    title: String,
+    subtitle: String,
+    store: AppStore,
+    vm: Option<VmRecord>,
+    app_item: Option<PublishedApp>,
+    is_desktop: bool,
+    app_icon: Option<egui::TextureHandle>,
+    status: String,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<CliWorkerEvent>>,
+    window_cloak: StartupWindowCloak,
+    last_err_layout: bool,
+}
+
+impl CliLauncherApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: AppStore,
+        vm: Option<VmRecord>,
+        app_item: Option<PublishedApp>,
+        is_desktop: bool,
+        init_error: Option<String>,
+    ) -> Self {
+        let window_cloak = attach_command_window_cloak(cc);
+        apply_command_theme(&cc.egui_ctx);
+        let (title, subtitle) = match (&vm, &app_item, is_desktop) {
+            (Some(v), Some(a), false) => (a.name.clone(), format!("{} · RemoteApp", v.name)),
+            (Some(v), _, true) => (
+                if i18n::is_en() {
+                    format!("{} Full Desktop", v.name)
+                } else {
+                    format!("{} 完整桌面", v.name)
+                },
+                tr("VMware 远程桌面直连", "VMware Remote Desktop Direct").into(),
+            ),
+            _ => (
+                tr("VMware RemoteApp 启动器", "VMware RemoteApp Launcher").into(),
+                tr("快速唤醒通道", "Fast Wake Channel").into(),
+            ),
+        };
+        let app_icon = match (&vm, &app_item) {
+            (Some(v), Some(a)) => store::load_icon_png_bytes(&v.id, &a.alias)
+                .and_then(|bytes| load_png_texture(&cc.egui_ctx, "cli_launch_icon", &bytes)),
+            _ => None,
+        };
+        let has_init_err = init_error.is_some();
+        let mut launcher = Self {
+            title,
+            subtitle,
+            store,
+            vm,
+            app_item,
+            is_desktop,
+            app_icon,
+            status: tr(
+                "正在唤醒虚拟机并等待网络就绪...",
+                "Waking VM and waiting for network...",
+            )
+            .into(),
+            error: init_error,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            window_cloak,
+            last_err_layout: has_init_err,
+        };
+        if launcher.error.is_none() {
+            launcher.start_worker(cc.egui_ctx.clone());
+        }
+        launcher
+    }
+
+    fn start_worker(&mut self, ctx: egui::Context) {
+        let Some(vm) = self.vm.clone() else {
+            self.error = Some(
+                tr(
+                    "未找到对应的虚拟机配置，请打开主程序检查。",
+                    "VM configuration not found. Please open the main window to check.",
+                )
+                .into(),
+            );
+            return;
+        };
+        let app_item = self.app_item.clone();
+        let is_desktop = self.is_desktop;
+        let store_snap = self.store.clone();
+        self.error = None;
+        self.status = if i18n::is_en() {
+            format!("Preparing to wake '{}'...", vm.name)
+        } else {
+            format!("正在准备唤醒「{}」...", vm.name)
+        };
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel_c = self.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let wake_res = vmware_bridge::ensure_vm_awake_and_get_ip(
+                &store_snap.custom_vmrun_path,
+                &vm,
+                Some(cancel_c),
+                move |msg| {
+                    let _ = tx_p.send(CliWorkerEvent::Progress(msg));
+                    ctx_p.request_repaint();
+                },
+            );
+            let final_res = match wake_res {
+                Ok(ip) => {
+                    let launch_r = if is_desktop {
+                        rdp_engine::launch_full_desktop(&store_snap, &vm, &ip).map(|_| ip.clone())
+                    } else if let Some(ref pa) = app_item {
+                        rdp_engine::launch_app(&store_snap, &vm, &ip, pa).map(|_| ip.clone())
+                    } else {
+                        Err("未找到对应的 RemoteApp 配置".into())
+                    };
+                    if let Ok(ref ok_ip) = launch_r {
+                        persist_cli_launch_meta(
+                            &vm.id,
+                            app_item.as_ref().map(|a| a.alias.as_str()),
+                            ok_ip,
+                        );
+                    }
+                    launch_r
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(CliWorkerEvent::Done(final_res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn current_stage(&self) -> usize {
+        if self.status.contains("RDP") || self.status.contains("端口") || self.status.contains("启动")
+        {
+            2
+        } else if self.status.contains("IP") || self.status.contains("网络") || self.status.contains("Tools")
+        {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+impl eframe::App for CliLauncherApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        CmdPalette::CANVAS.to_normalized_gamma_f32()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.window_cloak.tick_needs_repaint() {
+            ctx.request_repaint();
+        }
+        if let Some(ref rx) = self.rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    CliWorkerEvent::Progress(m) => self.status = m,
+                    CliWorkerEvent::Done(Ok(_)) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                    CliWorkerEvent::Done(Err(e)) => {
+                        self.error = Some(e);
+                    }
+                }
+            }
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel.store(true, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        let has_err = self.error.is_some();
+        if has_err != self.last_err_layout {
+            self.last_err_layout = has_err;
+            let target_sz = if has_err {
+                egui::vec2(476.0, 228.0)
+            } else {
+                egui::vec2(460.0, 170.0)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_sz));
+        }
+        let stage = self.current_stage();
+
+        // 底部操作栏永久锚定在窗口底边，无论错误文案多长都绝不被挤出或裁切！
+        egui::TopBottomPanel::bottom("cli_launcher_footer")
+            .exact_height(46.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(CmdPalette::CANVAS)
+                    .inner_margin(egui::Margin {
+                        left: 18.0,
+                        right: 18.0,
+                        top: 4.0,
+                        bottom: 12.0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                if has_err {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if secondary_btn(ui, None, tr("关闭", "Close"), true, false).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if self.vm.is_some()
+                            && primary_btn(
+                                ui,
+                                Some(CmdIcon::Restart),
+                                tr("重试", "Retry"),
+                                true,
+                                false,
+                            )
+                            .clicked()
+                        {
+                            self.start_worker(ctx.clone());
+                        }
+                    });
+                } else {
+                    ui.horizontal_centered(|ui| {
+                        ui.add(
+                            egui::Spinner::new()
+                                .size(13.0)
+                                .color(CmdPalette::ACCENT_HOVER),
+                        );
+                        let msg_w = (ui.available_width() - 68.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(msg_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.status)
+                                            .size(11.5)
+                                            .color(CmdPalette::TEXT_2),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if secondary_btn(ui, None, tr("取消", "Cancel"), true, false).clicked()
+                            {
+                                self.cancel.store(true, Ordering::Relaxed);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                    });
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(CmdPalette::CANVAS))
+            .show(ctx, |ui| {
+                // 顶部电光扫光进度线
+                let (bar_r, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 3.0),
+                    egui::Sense::hover(),
+                );
+                if has_err {
+                    ui.painter().rect_filled(bar_r, 0.0_f32, CmdPalette::RED);
+                } else {
+                    draw_shimmer_bar(ui, bar_r, true);
+                }
+
+                egui::Frame::none()
+                    .inner_margin(egui::Margin {
+                        left: 18.0,
+                        right: 18.0,
+                        top: 14.0,
+                        bottom: 6.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // 左侧应用原生图标 / 桌面徽标
+                            if let Some(ref tex) = self.app_icon {
+                                ui.image(egui::load::SizedTexture::new(tex.id(), [42.0, 42.0]));
+                            } else {
+                                let (ir, _) = ui.allocate_exact_size(
+                                    egui::vec2(42.0, 42.0),
+                                    egui::Sense::hover(),
+                                );
+                                if self.is_desktop {
+                                    ui.painter().rect(
+                                        ir,
+                                        egui::Rounding::same(10.0),
+                                        CmdPalette::ACCENT_SOFT,
+                                        egui::Stroke::new(1.0_f32, CmdPalette::ACCENT),
+                                    );
+                                    draw_icon(
+                                        ui.painter(),
+                                        ir.center(),
+                                        20.0,
+                                        CmdIcon::Desktop,
+                                        CmdPalette::ACCENT_HOVER,
+                                    );
+                                } else {
+                                    draw_app_placeholder_icon(ui.painter(), ir, &self.title);
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new(&self.title)
+                                        .size(15.0)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&self.subtitle)
+                                        .size(11.5)
+                                        .color(CmdPalette::TEXT_3),
+                                );
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        if let Some(err) = self.error.clone() {
+                            let err_box_h = ui.available_height().max(54.0);
+                            egui::Frame::none()
+                                .fill(CmdPalette::RED_SOFT)
+                                .stroke(egui::Stroke::new(1.0_f32, CmdPalette::RED))
+                                .rounding(7.0_f32)
+                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                .show(ui, |ui| {
+                                    let inner_w = ui.available_width();
+                                    ui.set_width(inner_w);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("cli_err_scroll")
+                                        .max_height((err_box_h - 18.0).max(38.0))
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 4.0).max(160.0));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(err)
+                                                        .size(11.5)
+                                                        .color(CmdPalette::RED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                        } else {
+                            // 三阶段步骤条
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let stages = [
+                                    tr("01 唤醒主机", "01 Wake VM"),
+                                    tr("02 网络就绪", "02 Network"),
+                                    tr("03 拉起应用", "03 Launch"),
+                                ];
+                                for (idx, name) in stages.iter().enumerate() {
+                                    let done = idx < stage;
+                                    let active = idx == stage;
+                                    let fg = if done {
+                                        CmdPalette::GREEN
+                                    } else if active {
+                                        CmdPalette::ACCENT_HOVER
+                                    } else {
+                                        CmdPalette::TEXT_3
+                                    };
+                                    let bg = if done {
+                                        CmdPalette::GREEN_SOFT
+                                    } else if active {
+                                        CmdPalette::ACCENT_SOFT
+                                    } else {
+                                        CmdPalette::SURFACE
+                                    };
+                                    let (sr, _) = ui.allocate_exact_size(
+                                        egui::vec2(84.0, 22.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect(
+                                        sr,
+                                        egui::Rounding::same(5.0),
+                                        bg,
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            if active || done {
+                                                fg
+                                            } else {
+                                                CmdPalette::BORDER
+                                            },
+                                        ),
+                                    );
+                                    let g = ui.painter().layout_no_wrap(
+                                        (*name).to_string(),
+                                        egui::FontId::proportional(10.5),
+                                        fg,
+                                    );
+                                    ui::theme::draw_galley_centered(ui.painter(), sr, g, fg);
+                                }
+                            });
+                        }
+                    });
+            });
+    }
+}
+
+fn persist_cli_launch_meta(vm_id: &str, alias: Option<&str>, ip: &str) {
+    let mut store = store::load_store().store;
+    if let Some(vm) = store.vms.iter_mut().find(|v| v.id == vm_id) {
+        vm.last_ip = ip.to_string();
+        if let Some(al) = alias {
+            if let Some(a) = vm.published_apps.iter_mut().find(|x| x.alias == al) {
+                a.last_launched_ts = now_unix_secs();
+            }
+        }
+        let _ = store::save_store(&store);
+    }
+}
+
+fn run_cli_mode(target: CliTarget) -> eframe::Result<()> {
+    let store = store::load_store().store;
+    i18n::set_language(store.language);
+    let (vm, app_item, is_desktop, init_err) = match target {
+        CliTarget::RemoteApp { vm_id, alias } => {
+            if let Some(vm) = store.vms.iter().find(|v| v.id == vm_id).cloned() {
+                if let Some(pa) = vm.published_apps.iter().find(|a| a.alias == alias).cloned() {
+                    (Some(vm), Some(pa), false, None)
+                } else {
+                    (
+                        Some(vm),
+                        None,
+                        false,
+                        Some(if i18n::is_en() {
+                            format!("App alias '{}' was not found in VM config; it may have been removed.", alias)
+                        } else {
+                            format!("未在虚拟机配置中找到应用别名「{}」，可能已被移除。", alias)
+                        }),
+                    )
+                }
+            } else {
+                (
+                    None,
+                    None,
+                    false,
+                    Some(
+                        tr(
+                            "未找到对应的虚拟机配置，可能已从库中移除。",
+                            "VM configuration not found; it may have been removed from the library.",
+                        )
+                        .into(),
+                    ),
+                )
+            }
+        }
+        CliTarget::FullDesktop { vm_id } => {
+            if let Some(vm) = store.vms.iter().find(|v| v.id == vm_id).cloned() {
+                (Some(vm), None, true, None)
+            } else {
+                (
+                    None,
+                    None,
+                    true,
+                    Some(
+                        tr(
+                            "未找到对应的虚拟机配置，可能已从库中移除。",
+                            "VM configuration not found; it may have been removed from the library.",
+                        )
+                        .into(),
+                    ),
+                )
+            }
+        }
+    };
+
+    // 极速零闪烁通道：若目标 VM 已在线且端口直通，直接拉起 mstsc 后静默退出，不弹窗！
+    if init_err.is_none() {
+        if let Some(ref v) = vm {
+            if let Some(live_ip) = vmware_bridge::quick_check_vm_ready_ip(&store.custom_vmrun_path, v)
+            {
+                let res = if is_desktop {
+                    rdp_engine::launch_full_desktop(&store, v, &live_ip)
+                } else if let Some(ref pa) = app_item {
+                    rdp_engine::launch_app(&store, v, &live_ip, pa)
+                } else {
+                    Err("缺少目标应用".into())
+                };
+                if res.is_ok() {
+                    persist_cli_launch_meta(
+                        &v.id,
+                        app_item.as_ref().map(|a| a.alias.as_str()),
+                        &live_ip,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let init_size = if init_err.is_some() {
+        [476.0, 228.0]
+    } else {
+        [460.0, 170.0]
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(init_size)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_icon(generate_window_icon()),
+        dithering: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        tr("VMware RemoteApp 启动器", "VMware RemoteApp Launcher"),
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(CliLauncherApp::new(
+                cc, store, vm, app_item, is_desktop, init_err,
+            )))
+        }),
+    )
+}
+
+fn build_cli_aumid(target: &CliTarget) -> String {
+    let raw = match target {
+        CliTarget::RemoteApp { alias, .. } => alias.as_str(),
+        CliTarget::FullDesktop { vm_id } => vm_id.as_str(),
+    };
+    let safe: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    if safe.is_empty() {
+        "VMwareRemoteApp.Studio.Launch".into()
+    } else {
+        format!("VMwareRemoteApp.Studio.Launch.{}", safe)
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    install_panic_hook();
+
+    if let Some(target) = parse_cli_target() {
+        // 快捷方式启动器使用独立 AUMID（且不加单实例锁，支持并行秒开多个 RemoteApp）
+        set_current_process_aumid(&build_cli_aumid(&target));
+        return run_cli_mode(target);
+    }
+
+    let autostart_launch = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
+
+    // 主界面防双开：若已有主窗口在运行，手动启动时将其还原并前置（含托盘隐藏态），自启触发时静默退出；
+    // 若未找到已有窗口（说明上一个实例正在收尾退出），短暂重试获取互斥锁，避免紧接着重启时漏启动。
+    let _singleton_guard = match SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+        Some(g) => g,
+        None => {
+            if autostart_launch || activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
+                return Ok(());
+            }
+            let mut acquired = None;
+            for _ in 0..8 {
+                thread::sleep(std::time::Duration::from_millis(50));
+                if let Some(g) = SingleInstanceGuard::try_acquire(MAIN_SINGLETON_MUTEX) {
+                    acquired = Some(g);
+                    break;
+                }
+                if activate_existing_window_by_title(MAIN_WINDOW_TITLE) {
+                    return Ok(());
+                }
+            }
+            match acquired {
+                Some(g) => g,
+                None => return Ok(()),
+            }
+        }
+    };
+
+    // 在创建任何窗口前声明主程序专属 AUMID，避免任务栏误借用第三方应用快捷方式的图标
+    set_current_process_aumid(MAIN_AUMID);
+
+    let outcome = store::load_store();
+    i18n::set_language(outcome.store.language);
+    let start_hidden =
+        autostart_launch && outcome.store.minimize_to_tray && outcome.store.autostart_silent;
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1160.0, 720.0])
+            .with_min_inner_size([860.0, 540.0])
+            .with_visible(!start_hidden)
+            .with_icon(generate_window_icon()),
+        dithering: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        MAIN_WINDOW_TITLE,
+        options,
+        Box::new(move |cc| Ok(Box::new(VmraCompanionApp::new(cc, outcome, start_hidden)))),
+    )
+}

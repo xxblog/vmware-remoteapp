@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.log
+*.pdb
+*.bak
+*.tmp
+*.user
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

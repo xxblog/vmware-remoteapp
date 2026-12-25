@@ -1,0 +1,3001 @@
+use crate::i18n::{self, tr, AppLanguage};
+use crate::model::{
+    now_unix_secs, AppStore, CandidateScanResult, HealthItem, PublishedApp, RdpPreset, VmRecord,
+    VmRunState,
+};
+use crate::tray::{TrayController, TrayEvent, TraySnapshot};
+use crate::ui::theme::{
+    apply_command_theme, attach_command_window_cloak, extract_win32_hwnd, load_png_texture,
+    CmdPalette, LOG_DRAWER_DEFAULT_HEIGHT,
+};
+use crate::vmware_bridge::{
+    normalize_vmx_key, PublishBatchOutcome, ScannedVm, VmPowerAction,
+};
+use crate::win_api::{self, trim_process_working_set, StartupWindowCloak};
+use crate::{rdp_engine, store, vmware_bridge};
+use base64::Engine;
+use eframe::egui;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) const RAIL_WIDTH_EXPANDED: f32 = 212.0;
+pub(crate) const RAIL_WIDTH_COLLAPSED: f32 = 64.0;
+const WIDE_INSPECTOR_THRESHOLD: f32 = 1040.0;
+pub(crate) const PRESET_CTX_MENU_ID_KEY: &str = "cmd_preset_ctx_menu_state";
+
+const MAX_LOG_ENTRIES: usize = 100;
+const TEX_KEY_VM_BADGE_PREVIEW: &str = "vmbadge::preview";
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub enum ActiveTab {
+    AllApps,
+    Vm(String),
+    AddVm,
+    Settings,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum VmSubView {
+    Apps,
+    Discover,
+    Health,
+    Settings,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum AppLayoutMode {
+    Grid,
+    List,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+pub enum AppFilterMode {
+    #[default]
+    All,
+    Pinned,
+    Recent,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+pub enum PresetSettingsTab {
+    #[default]
+    Basic,
+    Devices,
+    Display,
+    Advanced,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Clone)]
+pub struct LogEntry {
+    pub time_label: String,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+/// 危险操作二次确认动作（严禁绑定全局 Enter 误触）
+#[derive(Clone)]
+pub enum ConfirmAction {
+    PowerOffHard {
+        vm: VmRecord,
+    },
+    RemoveVm {
+        vm_id: String,
+        vm_name: String,
+    },
+    DeleteApps {
+        /// 支持按 VM 分组的单个或批量删除
+        groups: Vec<(String, Vec<String>)>,
+        summary: String,
+    },
+}
+
+/// 编辑已发布应用属性弹窗状态
+#[derive(Clone)]
+pub struct EditAppModal {
+    pub vm_id: String,
+    pub alias: String,
+    pub name: String,
+    pub path: String,
+    pub cmdline: String,
+}
+
+/// 编辑虚拟机显示名称与自定义图标弹窗状态（支持名称、文字、背景颜色与本地图片）
+#[derive(Clone)]
+pub struct EditVmBadgeModal {
+    pub vm_id: String,
+    pub vm_name: String,
+    pub badge_text: String,
+    pub badge_color: String,
+    pub has_image: bool,
+    pub pending_image_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub pending_remove_image: bool,
+    pub decoding_image: bool,
+    pub orig_name: String,
+    pub orig_text: String,
+    pub orig_color: String,
+    pub orig_has_image: bool,
+}
+
+/// 虚拟机设置页独立编辑草稿（未点保存绝不随 UI 偏好顺手落盘）
+#[derive(Clone, PartialEq, Eq)]
+pub struct VmSettingsDraft {
+    pub name: String,
+    pub username: String,
+    pub password: String,
+    pub rdp_port: u16,
+    pub wake_timeout_secs: u32,
+    pub preset_id: String,
+    pub auto_inject_rdp_cred: bool,
+    pub headless_wake: bool,
+}
+
+impl VmSettingsDraft {
+    pub fn from_vm(vm: &VmRecord) -> Self {
+        Self {
+            name: vm.name.clone(),
+            username: vm.username.clone(),
+            password: vm.password.clone(),
+            rdp_port: vm.rdp_port,
+            wake_timeout_secs: vm.wake_timeout_secs,
+            preset_id: vm.preset_id.clone(),
+            auto_inject_rdp_cred: vm.auto_inject_rdp_cred,
+            headless_wake: vm.headless_wake,
+        }
+    }
+
+    pub fn is_dirty(&self, vm: &VmRecord) -> bool {
+        self.name != vm.name
+            || self.username != vm.username
+            || self.password != vm.password
+            || self.rdp_port != vm.rdp_port
+            || self.wake_timeout_secs != vm.wake_timeout_secs
+            || self.preset_id != vm.preset_id
+            || self.auto_inject_rdp_cred != vm.auto_inject_rdp_cred
+            || self.headless_wake != vm.headless_wake
+    }
+}
+
+/// 全局设置页独立编辑草稿
+#[derive(Clone)]
+pub struct SettingsDraft {
+    pub presets: Vec<RdpPreset>,
+    pub custom_vmrun_path: String,
+}
+
+impl SettingsDraft {
+    pub fn from_store(store: &AppStore) -> Self {
+        Self {
+            presets: store.presets.clone(),
+            custom_vmrun_path: store.custom_vmrun_path.clone(),
+        }
+    }
+
+    pub fn is_dirty(&self, store: &AppStore) -> bool {
+        self.presets != store.presets || self.custom_vmrun_path != store.custom_vmrun_path
+    }
+}
+
+/// 手动添加虚拟机表单状态（从 God Struct 收口）
+pub struct ManualVmForm {
+    pub name: String,
+    pub vmx_path: String,
+    pub os_label: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for ManualVmForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            vmx_path: String::new(),
+            os_label: "Win10".into(),
+            username: "Administrator".into(),
+            password: String::new(),
+        }
+    }
+}
+
+impl ManualVmForm {
+    pub fn reset_after_add(&mut self) {
+        self.name.clear();
+        self.vmx_path.clear();
+        self.password.clear();
+    }
+}
+
+/// 预设面板 UI 交互状态（从 God Struct 收口）
+#[derive(Default)]
+pub struct PresetUiState {
+    pub selected_idx: usize,
+    pub tab: PresetSettingsTab,
+    pub editing_meta: bool,
+    pub rename_backup: Option<String>,
+    pub rename_focus_next: bool,
+    pub show_rdp_preview: bool,
+    /// 按预设快照缓存 `.rdp` 预览文本，避免开启预览后每帧重建
+    pub rdp_preview_cache: Option<(RdpPreset, String)>,
+}
+
+impl PresetUiState {
+    pub fn reset_rename(&mut self) {
+        self.editing_meta = false;
+        self.rename_backup = None;
+        self.rename_focus_next = false;
+    }
+
+    pub fn cached_rdp_preview(&mut self, preset: &RdpPreset) -> &str {
+        let hit = self
+            .rdp_preview_cache
+            .as_ref()
+            .map(|(cached, _)| cached == preset)
+            .unwrap_or(false);
+        if !hit {
+            let txt = rdp_engine::build_preset_preview_rdp(preset);
+            self.rdp_preview_cache = Some((preset.clone(), txt));
+        }
+        &self.rdp_preview_cache.as_ref().unwrap().1
+    }
+}
+
+/// 按虚拟机完全隔离的临时 UI 状态（杜绝跨 VM 串台）
+#[derive(Default)]
+pub struct VmUiState {
+    pub subview: Option<VmSubView>,
+    pub app_search: String,
+    pub candidate_filter: String,
+    pub selected_app_alias: Option<String>,
+    pub multi_select_mode: bool,
+    pub selected_app_aliases: HashSet<String>,
+    pub discover_multi_select: bool,
+    pub selected_candidates: HashSet<String>,
+    pub manual_exe_name: String,
+    pub manual_exe_path: String,
+    pub manual_exe_cmdline: String,
+    pub show_password_plain: bool,
+    pub settings_draft: Option<VmSettingsDraft>,
+    /// 候选软件筛选结果索引缓存（按 `(scan_epoch, filter_lower)` 失效，避免每帧克隆 500 条候选软件）
+    pub discover_cache_key: Option<(u64, String)>,
+    pub discover_filtered_indices: Vec<usize>,
+}
+
+/// 后台任务计数与 IP 轮询代际号追踪器
+#[derive(Default)]
+struct JobTracker {
+    global_jobs: usize,
+    vm_jobs: HashMap<String, usize>,
+    boot_ip_gen: HashMap<String, u64>,
+}
+
+impl JobTracker {
+    fn is_global_busy(&self) -> bool {
+        self.global_jobs > 0
+    }
+
+    fn is_any_busy(&self) -> bool {
+        self.global_jobs > 0 || self.vm_jobs.values().any(|&c| c > 0)
+    }
+
+    fn is_vm_busy(&self, vm_id: &str) -> bool {
+        self.vm_jobs.get(vm_id).copied().unwrap_or(0) > 0
+    }
+
+    fn inc_global(&mut self) {
+        self.global_jobs += 1;
+    }
+
+    fn dec_global(&mut self) {
+        self.global_jobs = self.global_jobs.saturating_sub(1);
+    }
+
+    fn inc_vm(&mut self, vm_id: &str) {
+        *self.vm_jobs.entry(vm_id.to_string()).or_insert(0) += 1;
+    }
+
+    fn dec_vm(&mut self, vm_id: &str) {
+        if let Some(cnt) = self.vm_jobs.get_mut(vm_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.vm_jobs.remove(vm_id);
+            }
+        }
+    }
+
+    fn next_boot_ip_gen(&mut self, vm_id: &str) -> u64 {
+        let entry = self.boot_ip_gen.entry(vm_id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn is_current_boot_ip_gen(&self, vm_id: &str, gen: u64) -> bool {
+        self.boot_ip_gen.get(vm_id).copied() == Some(gen)
+    }
+}
+
+/// 统一图标 GPU 纹理缓存（含负缓存、预览单次上传与按前缀精准回收）
+#[derive(Default)]
+struct IconCache {
+    textures: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl IconCache {
+    fn pub_key(vm_id: &str, alias: &str) -> String {
+        format!("pub::{}::{}", vm_id, alias)
+    }
+
+    fn vm_badge_key(vm_id: &str) -> String {
+        format!("vmbadge::{}", vm_id)
+    }
+
+    fn decode_and_cache_png_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        bytes: Option<Vec<u8>>,
+    ) -> Option<egui::TextureId> {
+        let decoded = bytes.and_then(|raw| load_png_texture(ctx, &key, &raw));
+        let id = decoded.as_ref().map(|t| t.id());
+        self.textures.insert(key, decoded);
+        id
+    }
+
+    fn get_or_load_vm_badge(
+        &mut self,
+        ctx: &egui::Context,
+        vm_id: &str,
+    ) -> Option<egui::TextureId> {
+        let key = Self::vm_badge_key(vm_id);
+        if let Some(entry) = self.textures.get(&key) {
+            return entry.as_ref().map(|t| t.id());
+        }
+        let bytes = store::load_vm_badge_png_bytes(vm_id);
+        self.decode_and_cache_png_bytes(ctx, key, bytes)
+    }
+
+    /// 预览纹理仅在缓存失效（重新选图）时上传 GPU 一次，彻底避免每帧重传
+    fn get_or_upload_vm_badge_preview(
+        &mut self,
+        ctx: &egui::Context,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> egui::TextureId {
+        if let Some(Some(existing)) = self.textures.get(TEX_KEY_VM_BADGE_PREVIEW) {
+            return existing.id();
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+        let tex = ctx.load_texture(
+            TEX_KEY_VM_BADGE_PREVIEW.to_string(),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        self.textures
+            .insert(TEX_KEY_VM_BADGE_PREVIEW.to_string(), Some(tex));
+        id
+    }
+
+    fn clear_vm_badge_preview(&mut self) {
+        self.textures.remove(TEX_KEY_VM_BADGE_PREVIEW);
+    }
+
+    fn invalidate_vm_badge(&mut self, vm_id: &str) {
+        self.textures.remove(&Self::vm_badge_key(vm_id));
+        self.clear_vm_badge_preview();
+    }
+
+    fn get_or_load_published(
+        &mut self,
+        ctx: &egui::Context,
+        vm_id: &str,
+        alias: &str,
+    ) -> Option<egui::TextureId> {
+        let key = Self::pub_key(vm_id, alias);
+        if let Some(entry) = self.textures.get(&key) {
+            return entry.as_ref().map(|t| t.id());
+        }
+        let bytes = store::load_icon_png_bytes(vm_id, alias);
+        self.decode_and_cache_png_bytes(ctx, key, bytes)
+    }
+
+    fn get_or_load_b64(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        b64: &Option<String>,
+    ) -> Option<egui::TextureId> {
+        if let Some(entry) = self.textures.get(key) {
+            return entry.as_ref().map(|t| t.id());
+        }
+        let bytes = b64
+            .as_ref()
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+        self.decode_and_cache_png_bytes(ctx, key.to_string(), bytes)
+    }
+
+    fn invalidate_pub(&mut self, vm_id: &str, alias: &str) {
+        self.textures.remove(&Self::pub_key(vm_id, alias));
+    }
+
+    fn release_all_candidates(&mut self) {
+        self.textures.retain(|k, _| !k.starts_with("cand::"));
+    }
+
+    fn release_vm_candidates(&mut self, vm_id: &str) {
+        let prefix = format!("cand::{}::", vm_id);
+        self.textures.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    fn release_vm_all(&mut self, vm_id: &str) {
+        let pub_prefix = format!("pub::{}::", vm_id);
+        let cand_prefix = format!("cand::{}::", vm_id);
+        let badge_key = Self::vm_badge_key(vm_id);
+        self.textures.retain(|k, _| {
+            !k.starts_with(&pub_prefix) && !k.starts_with(&cand_prefix) && k != &badge_key
+        });
+    }
+}
+
+enum WorkerMsg {
+    VmsScanned {
+        scanned: Vec<ScannedVm>,
+        known_states: HashMap<String, (VmRunState, Option<String>)>,
+        silent: bool,
+    },
+    PowerDone {
+        vm_id: String,
+        vmx_path: String,
+        action: VmPowerAction,
+        res: Result<String, String>,
+    },
+    BootIpReady {
+        vm_id: String,
+        gen: u64,
+        ip: Option<String>,
+    },
+    PublishedSynced {
+        vm_id: String,
+        updated_icon_aliases: Vec<String>,
+        res: Result<Vec<PublishedApp>, String>,
+    },
+    CandidatesScanned {
+        vm_id: String,
+        res: Result<CandidateScanResult, String>,
+    },
+    HealthResult {
+        vm_id: String,
+        res: Result<Vec<HealthItem>, String>,
+    },
+    AppsBatchPublished {
+        vm_id: String,
+        apps: Vec<PublishedApp>,
+        res: Result<PublishBatchOutcome, String>,
+    },
+    AppsDeleted {
+        vm_id: String,
+        aliases: Vec<String>,
+        res: Result<(), String>,
+    },
+    ShortcutDone {
+        vm_id: String,
+        res: Result<String, String>,
+    },
+    Progress(String),
+    LaunchDone {
+        vm_id: String,
+        app_alias: Option<String>,
+        new_ip: Option<String>,
+        res: Result<String, String>,
+    },
+    RdpSignSetupDone(Result<rdp_engine::RdpSignCertInfo, String>),
+    RdpSignUninstallDone(Result<(), String>),
+    VmBadgeImageDecoded {
+        vm_id: String,
+        res: Result<(u32, u32, Vec<u8>), String>,
+    },
+    VmBadgeSaved {
+        vm_id: String,
+        res: Result<(), String>,
+    },
+    CredentialsCleared {
+        vm_name: String,
+        res: Result<(), String>,
+    },
+    VmrunDetected(Option<(String, &'static str)>),
+}
+
+enum LaunchKind {
+    RemoteApp(PublishedApp),
+    FullDesktop,
+}
+
+pub struct VmraCompanionApp {
+    pub store: AppStore,
+    state_map: HashMap<String, VmRunState>,
+    known_vmx_keys: HashSet<String>,
+    pub scanned_cache: Vec<ScannedVm>,
+    pub cached_vmrun_detect: Option<(String, &'static str)>,
+
+    // Command 曜石布局状态
+    pub rail_expanded: bool,
+    pub show_inspector: bool,
+    pub narrow_inspector_open: bool,
+
+    pub active_tab: ActiveTab,
+    pub app_layout: AppLayoutMode,
+    pub app_filter: AppFilterMode,
+    pub sort_asc: bool,
+
+    // 跨 VM 统一命令启动台状态
+    pub global_app_search: String,
+    pub global_selected_app: Option<(String, String)>,
+    pub global_multi_select: bool,
+    pub global_selected_apps: HashSet<(String, String)>,
+
+    /// 按 VM 隔离的临时 UI 状态
+    pub vm_ui: HashMap<String, VmUiState>,
+    pub settings_draft: Option<SettingsDraft>,
+    pub preset_ui: PresetUiState,
+    pub vmrun_editing_path: bool,
+    pub focus_search_next: bool,
+
+    pub confirm_dialog: Option<ConfirmAction>,
+    pub edit_app_modal: Option<EditAppModal>,
+    pub edit_vm_badge_modal: Option<EditVmBadgeModal>,
+
+    pub manual_vm: ManualVmForm,
+
+    pub candidates_by_vm: HashMap<String, CandidateScanResult>,
+    pub scan_epoch: u64,
+    pub health_by_vm: HashMap<String, Vec<HealthItem>>,
+    icons: IconCache,
+    jobs: JobTracker,
+
+    /// 分级状态反馈与历史操作日志抽屉
+    pub last_status: LogEntry,
+    pub logs: VecDeque<LogEntry>,
+    pub show_log_drawer: bool,
+    /// 记录底部日志抽屉实时高度（含用户拖拽后的高度，供窄屏检视抽屉精准贴齐底边）
+    pub log_drawer_height: f32,
+
+    was_focused: bool,
+    last_scan_instant: Instant,
+    started_at: Instant,
+    startup_trim_done: bool,
+    unfocused_since: Option<Instant>,
+    background_trim_done: bool,
+    main_hwnd: Option<isize>,
+    tray: Option<TrayController>,
+    allow_real_exit: Arc<AtomicBool>,
+    hidden_in_tray: bool,
+    /// 静默自启进托盘时等待 eframe 首帧 `post_rendering()` 结束后的隐藏倒计时（0 = 无需隐藏）
+    pending_initial_hide_frames: u8,
+    /// 已完成的启动渲染帧计数（用于无 DWM 斗篷环境下仍确保托盘延后到首帧 ShowWindow 之后创建）
+    startup_frames_drawn: u8,
+    tray_dirty: bool,
+    last_tray_snapshot_sig: u64,
+    window_cloak: StartupWindowCloak,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+}
+
+fn format_hms_parts(h: u16, m: u16, s: u16) -> String {
+    format!("{:02}:{:02}:{:02}", h % 24, m % 60, s % 60)
+}
+
+fn format_local_hms() -> String {
+    let (h, m, s) = win_api::get_local_hms();
+    format_hms_parts(h, m, s)
+}
+
+/// 纯函数：判断当前帧是否已安全度过主窗口首帧显形阶段，可以延后拉起系统托盘
+fn should_activate_deferred_tray(
+    startup_frames_drawn: u8,
+    is_cloaked: bool,
+    minimize_to_tray: bool,
+    tray_active: bool,
+) -> bool {
+    minimize_to_tray && !tray_active && !is_cloaked && startup_frames_drawn >= 2
+}
+
+/// 纯函数：合并扫描结果与已知状态到 `AppStore`（避免重复扫描与 O(n²) 归一化）
+fn merge_scanned_vms_into_store(
+    store: &mut AppStore,
+    scanned: &[ScannedVm],
+    known_states: &HashMap<String, (VmRunState, Option<String>)>,
+) -> bool {
+    let auto_import = !store.initial_discovery_done && store.vms.is_empty();
+    let mut store_dirty = false;
+
+    let mut idx_by_key: HashMap<String, usize> = store
+        .vms
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (normalize_vmx_key(&v.vmx_path), i))
+        .collect();
+
+    for s in scanned {
+        let key = normalize_vmx_key(&s.vmx_path);
+        if let Some(&idx) = idx_by_key.get(&key) {
+            let ex = &mut store.vms[idx];
+            if ex.os_label != s.os_label {
+                ex.os_label = s.os_label.clone();
+                store_dirty = true;
+            }
+            if !s.guest_ip.is_empty() && ex.last_ip != s.guest_ip {
+                ex.last_ip = s.guest_ip.clone();
+                store_dirty = true;
+            }
+        } else if auto_import && s.is_windows {
+            let mut rec = VmRecord::from_vmx(
+                s.name.clone(),
+                s.vmx_path.clone(),
+                s.os_label.clone(),
+            );
+            rec.last_ip = s.guest_ip.clone();
+            let new_idx = store.vms.len();
+            store.vms.push(rec);
+            idx_by_key.insert(key, new_idx);
+            store_dirty = true;
+        }
+    }
+
+    for vm in &mut store.vms {
+        let key = normalize_vmx_key(&vm.vmx_path);
+        if let Some((_, Some(ip))) = known_states.get(&key) {
+            if !ip.is_empty() && vm.last_ip != *ip {
+                vm.last_ip = ip.clone();
+                store_dirty = true;
+            }
+        }
+    }
+
+    if auto_import {
+        store.initial_discovery_done = true;
+        store_dirty = true;
+    }
+    store_dirty
+}
+
+/// 纯函数：将远程同步回来的已发布应用列表保留本机元数据（置顶、最后启动时间、命令行兜底）
+fn merge_synced_published_apps(existing: &[PublishedApp], incoming: &mut [PublishedApp]) {
+    let old_meta: HashMap<&str, (bool, u64, &str)> = existing
+        .iter()
+        .map(|a| (a.alias.as_str(), (a.pinned, a.last_launched_ts, a.cmdline.as_str())))
+        .collect();
+    for a in incoming {
+        if let Some(&(pin, ts, old_cmd)) = old_meta.get(a.alias.as_str()) {
+            a.pinned = pin;
+            a.last_launched_ts = ts;
+            if a.cmdline.is_empty() && !old_cmd.is_empty() {
+                a.cmdline = old_cmd.to_string();
+            }
+        }
+    }
+}
+
+/// 纯函数：批量删除应用后同步清理全局与单机选态
+fn cleanup_selection_after_apps_deleted(
+    vm_id: &str,
+    del_set: &HashSet<String>,
+    global_selected_app: &mut Option<(String, String)>,
+    global_selected_apps: &mut HashSet<(String, String)>,
+    vm_ui_st: &mut VmUiState,
+) {
+    if let Some((ref sel_vid, ref sel_al)) = *global_selected_app {
+        if sel_vid == vm_id && del_set.contains(sel_al) {
+            *global_selected_app = None;
+        }
+    }
+    global_selected_apps.retain(|(vid, al)| !(vid == vm_id && del_set.contains(al)));
+
+    if let Some(ref sel) = vm_ui_st.selected_app_alias {
+        if del_set.contains(sel) {
+            vm_ui_st.selected_app_alias = None;
+        }
+    }
+    vm_ui_st.selected_app_aliases.retain(|a| !del_set.contains(a));
+}
+
+/// 纯函数：构造精简的启动上下文快照（仅携带当前所需预设与签名字段，避免克隆整库所有 VM）
+fn build_lightweight_launch_store(store: &AppStore, vm: &VmRecord) -> AppStore {
+    let preset = rdp_engine::resolve_preset(store, vm);
+    AppStore {
+        language: store.language,
+        custom_vmrun_path: store.custom_vmrun_path.clone(),
+        presets: vec![preset],
+        vms: Vec::new(),
+        ui_prefs: Default::default(),
+        initial_discovery_done: store.initial_discovery_done,
+        rdp_sign_enabled: store.rdp_sign_enabled,
+        rdp_sign_sha256: store.rdp_sign_sha256.clone(),
+        rdp_sign_sha1: store.rdp_sign_sha1.clone(),
+        minimize_to_tray: store.minimize_to_tray,
+        autostart_enabled: store.autostart_enabled,
+        autostart_silent: store.autostart_silent,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscAction {
+    CloseLogDrawer,
+    CloseNarrowInspector,
+    BlockedByPopupOrRename,
+    ClearGlobalSearch,
+    ExitGlobalMultiSelect,
+    ClearVmSearch(String),
+    ExitVmMultiSelect(String),
+    ClearDiscoverFilter(String),
+    ExitDiscoverMultiSelect(String),
+    ReturnAllApps,
+    None,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_escape_action(
+    show_log_drawer: bool,
+    narrow_inspector_open: bool,
+    any_popup_or_rename: bool,
+    active_tab: &ActiveTab,
+    global_app_search: &str,
+    global_multi_select: bool,
+    vm_subview: Option<VmSubView>,
+    vm_ui_st: Option<&VmUiState>,
+) -> EscAction {
+    if show_log_drawer {
+        return EscAction::CloseLogDrawer;
+    }
+    if narrow_inspector_open {
+        return EscAction::CloseNarrowInspector;
+    }
+    if any_popup_or_rename {
+        return EscAction::BlockedByPopupOrRename;
+    }
+    match active_tab {
+        ActiveTab::AllApps => {
+            if !global_app_search.is_empty() {
+                EscAction::ClearGlobalSearch
+            } else if global_multi_select {
+                EscAction::ExitGlobalMultiSelect
+            } else {
+                EscAction::None
+            }
+        }
+        ActiveTab::Vm(vm_id) => match (vm_subview.unwrap_or(VmSubView::Apps), vm_ui_st) {
+            (VmSubView::Apps, Some(st)) if !st.app_search.is_empty() => {
+                EscAction::ClearVmSearch(vm_id.clone())
+            }
+            (VmSubView::Apps, Some(st)) if st.multi_select_mode => {
+                EscAction::ExitVmMultiSelect(vm_id.clone())
+            }
+            (VmSubView::Discover, Some(st)) if !st.candidate_filter.is_empty() => {
+                EscAction::ClearDiscoverFilter(vm_id.clone())
+            }
+            (VmSubView::Discover, Some(st)) if st.discover_multi_select => {
+                EscAction::ExitDiscoverMultiSelect(vm_id.clone())
+            }
+            _ => EscAction::None,
+        },
+        ActiveTab::AddVm | ActiveTab::Settings => EscAction::ReturnAllApps,
+    }
+}
+
+impl VmraCompanionApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        outcome: store::StoreLoadOutcome,
+        start_hidden: bool,
+    ) -> Self {
+        let main_hwnd = extract_win32_hwnd(cc);
+        // 统一先挂接 DWM 隐身斗篷（正常启动防闪白；静默自启挡住 eframe 0.29 首帧强显窗口）
+        let window_cloak = attach_command_window_cloak(cc);
+        apply_command_theme(&cc.egui_ctx);
+        let mut store = outcome.store;
+        let cached_vmrun_detect = vmware_bridge::locate_vmrun_with_type(&store.custom_vmrun_path);
+        let (tx, rx) = mpsc::channel();
+
+        // 开机自启持久化自愈
+        let mut autostart_sync_warn: Option<String> = None;
+        if store.autostart_enabled {
+            if let Err(e) = win_api::sync_windows_autostart(true) {
+                autostart_sync_warn = Some(format!("开机自启路径校准失败：{}", e));
+            }
+        } else if win_api::is_windows_autostart_registered() {
+            store.autostart_enabled = true;
+            let _ = win_api::sync_windows_autostart(true);
+            let _ = store::save_store(&store);
+        }
+
+        let valid_ids: HashSet<String> = store.vms.iter().map(|v| v.id.clone()).collect();
+        let active_tab = match &store.ui_prefs.active_vm_id {
+            Some(id) if valid_ids.contains(id) => ActiveTab::Vm(id.clone()),
+            _ => ActiveTab::AllApps,
+        };
+        let rail_expanded = store.ui_prefs.rail_expanded;
+        let app_layout = if store.ui_prefs.is_list_view {
+            AppLayoutMode::List
+        } else {
+            AppLayoutMode::Grid
+        };
+        let sort_asc = store.ui_prefs.sort_asc;
+        let known_vmx_keys: HashSet<String> = store
+            .vms
+            .iter()
+            .map(|v| normalize_vmx_key(&v.vmx_path))
+            .collect();
+
+        let init_entry = LogEntry {
+            time_label: format_local_hms(),
+            level: LogLevel::Info,
+            message: tr(
+                "正在检测本机 VMware 虚拟机状态...",
+                "Scanning local VMware virtual machines...",
+            )
+            .into(),
+        };
+
+        let allow_real_exit = Arc::new(AtomicBool::new(false));
+        let mut app = Self {
+            store,
+            state_map: HashMap::new(),
+            known_vmx_keys,
+            scanned_cache: Vec::new(),
+            cached_vmrun_detect,
+            rail_expanded,
+            show_inspector: true,
+            narrow_inspector_open: false,
+            active_tab,
+            app_layout,
+            app_filter: AppFilterMode::All,
+            sort_asc,
+            global_app_search: String::new(),
+            global_selected_app: None,
+            global_multi_select: false,
+            global_selected_apps: HashSet::new(),
+            vm_ui: HashMap::new(),
+            settings_draft: None,
+            preset_ui: PresetUiState::default(),
+            vmrun_editing_path: false,
+            focus_search_next: false,
+            confirm_dialog: None,
+            edit_app_modal: None,
+            edit_vm_badge_modal: None,
+            manual_vm: ManualVmForm::default(),
+            candidates_by_vm: HashMap::new(),
+            scan_epoch: 0,
+            health_by_vm: HashMap::new(),
+            icons: IconCache::default(),
+            jobs: JobTracker::default(),
+            last_status: init_entry,
+            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            show_log_drawer: false,
+            log_drawer_height: LOG_DRAWER_DEFAULT_HEIGHT,
+            was_focused: !start_hidden,
+            last_scan_instant: Instant::now(),
+            started_at: Instant::now(),
+            startup_trim_done: false,
+            unfocused_since: None,
+            background_trim_done: false,
+            main_hwnd,
+            tray: None,
+            allow_real_exit,
+            hidden_in_tray: start_hidden,
+            pending_initial_hide_frames: if start_hidden { 2 } else { 0 },
+            startup_frames_drawn: 0,
+            tray_dirty: true,
+            last_tray_snapshot_sig: 0,
+            window_cloak,
+            tx,
+            rx,
+        };
+
+        if let Some(warn) = outcome.warning {
+            app.push_log(LogLevel::Warn, warn);
+        }
+        if let Some(warn) = autostart_sync_warn {
+            app.push_log(LogLevel::Warn, warn);
+        }
+        // 仅在静默开机自启时立即挂托盘；正常打开窗口时延后到主窗口完成首帧显形后再创建托盘，
+        // 彻底避免托盘宿主窗口/Shell_NotifyIconW 抢在主窗口首帧 ShowWindow 之前干扰前台显窗
+        if start_hidden && app.store.minimize_to_tray {
+            app.ensure_tray_active(&cc.egui_ctx);
+        }
+        app.scan_local_vms(cc.egui_ctx.clone(), start_hidden);
+        if start_hidden {
+            trim_process_working_set();
+        }
+        app
+    }
+
+    fn spawn_worker<F>(&self, ctx: egui::Context, task: F)
+    where
+        F: FnOnce(&Sender<WorkerMsg>, &egui::Context) + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            task(&tx, &ctx);
+            ctx.request_repaint();
+        });
+    }
+
+    fn rebuild_known_vmx_keys(&mut self) {
+        self.known_vmx_keys.clear();
+        for vm in &self.store.vms {
+            self.known_vmx_keys.insert(normalize_vmx_key(&vm.vmx_path));
+        }
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, msg: impl Into<String>) {
+        let entry = LogEntry {
+            time_label: format_local_hms(),
+            level,
+            message: msg.into(),
+        };
+        self.last_status = entry.clone();
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(entry);
+    }
+
+    pub fn is_global_busy(&self) -> bool {
+        self.jobs.is_global_busy()
+    }
+
+    pub fn is_any_busy(&self) -> bool {
+        self.jobs.is_any_busy()
+    }
+
+    pub fn is_vm_busy(&self, vm_id: &str) -> bool {
+        self.jobs.is_vm_busy(vm_id)
+    }
+
+    pub fn vm_ui_mut(&mut self, vm_id: &str) -> &mut VmUiState {
+        self.vm_ui.entry(vm_id.to_string()).or_default()
+    }
+
+    pub fn current_subview(&self, vm_id: &str) -> VmSubView {
+        self.vm_ui
+            .get(vm_id)
+            .and_then(|s| s.subview)
+            .unwrap_or(VmSubView::Apps)
+    }
+
+    /// 释放「添加应用」页产生的临时候选软件 GPU 纹理
+    fn release_candidate_textures(&mut self) {
+        self.icons.release_all_candidates();
+    }
+
+    pub fn set_subview(&mut self, vm_id: &str, view: VmSubView) {
+        let prev = self.current_subview(vm_id);
+        self.vm_ui_mut(vm_id).subview = Some(view);
+        if prev == VmSubView::Discover && view != VmSubView::Discover {
+            self.release_candidate_textures();
+        }
+    }
+
+    /// 跳转到设置中心并直接定位选中指定 RDP 预设（供单机连接设置联动跳转）
+    pub fn open_settings_for_preset(&mut self, preset_id: &str) {
+        let draft = self
+            .settings_draft
+            .get_or_insert_with(|| SettingsDraft::from_store(&self.store));
+        if let Some(idx) = draft.presets.iter().position(|p| p.id == preset_id) {
+            self.preset_ui.selected_idx = idx;
+        }
+        self.preset_ui.reset_rename();
+        self.active_tab = ActiveTab::Settings;
+        self.persist_ui_prefs();
+    }
+
+    /// 切换显示语言（即时生效并持久化，同步刷新系统托盘菜单语言）
+    pub fn set_app_language(&mut self, lang: AppLanguage) {
+        if self.store.language == lang {
+            return;
+        }
+        self.store.language = lang;
+        i18n::set_language(lang);
+        self.tray_dirty = true;
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Success,
+                tr("界面语言已切换", "Display language updated"),
+            );
+        }
+    }
+
+    /// 统一宽屏/窄屏检视栏开关（消除 4 处重复分支）
+    pub fn toggle_inspector(&mut self, wide: bool) {
+        if wide {
+            self.show_inspector = !self.show_inspector;
+        } else {
+            self.narrow_inspector_open = !self.narrow_inspector_open;
+        }
+    }
+
+    /// 统一复制文本到剪贴板并写入状态栏日志
+    pub fn copy_text_with_log(&mut self, ctx: &egui::Context, text: impl Into<String>, log_msg: impl Into<String>) {
+        ctx.copy_text(text.into());
+        self.push_log(LogLevel::Info, log_msg);
+    }
+
+    /// 后台异步重新探测 vmrun.exe，避免 UI 线程访问注册表与文件系统
+    pub fn refresh_vmrun_detect_cache_async(&mut self, custom_path: String, ctx: egui::Context) {
+        self.spawn_worker(ctx, move |tx, _| {
+            let detected = vmware_bridge::locate_vmrun_with_type(&custom_path);
+            let _ = tx.send(WorkerMsg::VmrunDetected(detected));
+        });
+    }
+
+    pub fn persist_ui_prefs(&mut self) {
+        self.store.ui_prefs.rail_expanded = self.rail_expanded;
+        self.store.ui_prefs.is_list_view = self.app_layout == AppLayoutMode::List;
+        self.store.ui_prefs.sort_asc = self.sort_asc;
+        self.store.ui_prefs.active_vm_id = match &self.active_tab {
+            ActiveTab::Vm(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.tray_dirty = true;
+        if let Err(e) = store::save_store(&self.store) {
+            self.push_log(
+                LogLevel::Error,
+                format!(
+                    "{}: {}",
+                    tr("保存界面偏好失败", "Failed to save UI preferences"),
+                    e
+                ),
+            );
+        }
+    }
+
+    pub fn save_store_checked(&mut self) -> bool {
+        self.tray_dirty = true;
+        match store::save_store(&self.store) {
+            Ok(()) => true,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("保存配置失败：{}", e));
+                false
+            }
+        }
+    }
+
+    fn active_vm(&self) -> Option<&VmRecord> {
+        if let ActiveTab::Vm(ref id) = self.active_tab {
+            self.store.vms.iter().find(|v| v.id == *id)
+        } else {
+            None
+        }
+    }
+
+    /// 纯内存查询运行状态（零同步 Path::exists 阻塞，由后台扫描统一刷新 state_map）
+    pub fn vm_run_state(&self, vm: &VmRecord) -> VmRunState {
+        self.state_map
+            .get(&normalize_vmx_key(&vm.vmx_path))
+            .copied()
+            .unwrap_or(VmRunState::Stopped)
+    }
+
+    pub fn is_vmx_in_library(&self, vmx_path: &str) -> bool {
+        self.known_vmx_keys.contains(&normalize_vmx_key(vmx_path))
+    }
+
+    pub fn unadded_windows_vm_count(&self) -> usize {
+        self.scanned_cache
+            .iter()
+            .filter(|s| s.is_windows && !self.is_vmx_in_library(&s.vmx_path))
+            .count()
+    }
+
+    pub fn total_published_apps_count(&self) -> usize {
+        self.store.vms.iter().map(|v| v.published_apps.len()).sum()
+    }
+
+    pub fn select_vm(&mut self, vm_id: String) {
+        self.release_candidate_textures();
+        self.active_tab = ActiveTab::Vm(vm_id);
+        self.persist_ui_prefs();
+    }
+
+    pub fn remove_vm_from_library(&mut self, vm_id: &str) {
+        let removed = self.store.vms.iter().find(|v| v.id == vm_id).cloned();
+        let name = removed.as_ref().map(|v| v.name.clone()).unwrap_or_default();
+
+        // 凭据删除与沙箱目录清理由后台线程完成，不阻塞 UI 线程
+        let id_owned = vm_id.to_string();
+        thread::spawn(move || {
+            if let Some(ref vm) = removed {
+                let _ = rdp_engine::clear_vm_rdp_credentials(vm);
+            }
+            store::cleanup_vm_sandbox(&id_owned);
+        });
+
+        self.store.vms.retain(|v| v.id != vm_id);
+        self.rebuild_known_vmx_keys();
+        self.vm_ui.remove(vm_id);
+        self.candidates_by_vm.remove(vm_id);
+        self.health_by_vm.remove(vm_id);
+
+        if let Some((ref sel_vm, _)) = self.global_selected_app {
+            if sel_vm == vm_id {
+                self.global_selected_app = None;
+            }
+        }
+        self.global_selected_apps.retain(|(vid, _)| vid != vm_id);
+        self.icons.release_vm_all(vm_id);
+
+        if self.active_tab == ActiveTab::Vm(vm_id.to_string()) {
+            self.active_tab = ActiveTab::AllApps;
+        }
+        self.persist_ui_prefs();
+        self.push_log(
+            LogLevel::Success,
+            format!("已从库中移除「{}」并清理本地缓存（未删除虚拟机磁盘文件）", name),
+        );
+    }
+
+    pub fn add_vm_to_library(&mut self, mut rec: VmRecord) {
+        let key = normalize_vmx_key(&rec.vmx_path);
+        if let Some(ex) = self
+            .store
+            .vms
+            .iter()
+            .find(|v| normalize_vmx_key(&v.vmx_path) == key)
+        {
+            let id = ex.id.clone();
+            self.select_vm(id);
+            self.push_log(
+                LogLevel::Info,
+                format!("「{}」已在库中，已直接为你切换", rec.name),
+            );
+            return;
+        }
+        if rec.badge_color.trim().is_empty() {
+            let existing: Vec<String> = self
+                .store
+                .vms
+                .iter()
+                .map(|v| v.badge_color.clone())
+                .collect();
+            rec.badge_color = crate::model::pick_distinct_vm_badge_color(&existing, &rec.id);
+        }
+        let id = rec.id.clone();
+        let name = rec.name.clone();
+        self.known_vmx_keys.insert(key);
+        self.store.vms.push(rec);
+        self.store.initial_discovery_done = true;
+        self.select_vm(id);
+        self.push_log(LogLevel::Success, format!("已添加虚拟机「{}」到库", name));
+    }
+
+    pub fn open_edit_vm_badge(&mut self, vm_id: &str) {
+        if let Some(vm) = self.store.vms.iter().find(|v| v.id == vm_id) {
+            let cur_color = if crate::model::parse_hex_rgb(&vm.badge_color).is_some() {
+                vm.badge_color.clone()
+            } else {
+                let (r, g, b) = crate::model::effective_vm_badge_rgb(vm);
+                format!("#{:02X}{:02X}{:02X}", r, g, b)
+            };
+            self.icons.clear_vm_badge_preview();
+            self.edit_vm_badge_modal = Some(EditVmBadgeModal {
+                vm_id: vm.id.clone(),
+                vm_name: vm.name.clone(),
+                badge_text: vm.badge_text.clone(),
+                badge_color: cur_color.clone(),
+                has_image: vm.badge_has_image,
+                pending_image_rgba: None,
+                pending_remove_image: false,
+                decoding_image: false,
+                orig_name: vm.name.clone(),
+                orig_text: vm.badge_text.clone(),
+                orig_color: cur_color,
+                orig_has_image: vm.badge_has_image,
+            });
+        }
+    }
+
+    pub fn invalidate_vm_badge_tex(&mut self, vm_id: &str) {
+        self.icons.invalidate_vm_badge(vm_id);
+    }
+
+    pub fn clear_vm_badge_preview_tex(&mut self) {
+        self.icons.clear_vm_badge_preview();
+    }
+
+    pub fn icon_tex_vm_badge(
+        &mut self,
+        ctx: &egui::Context,
+        vm_id: &str,
+        has_image: bool,
+    ) -> Option<egui::TextureId> {
+        if !has_image {
+            return None;
+        }
+        self.icons.get_or_load_vm_badge(ctx, vm_id)
+    }
+
+    pub fn icon_tex_vm_badge_preview(
+        &mut self,
+        ctx: &egui::Context,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> egui::TextureId {
+        self.icons.get_or_upload_vm_badge_preview(ctx, w, h, rgba)
+    }
+
+    /// 异步解码自定义虚拟机图标图片（彻底消除非 PNG 图片在 UI 线程调用 PowerShell GDI+ 的卡顿）
+    pub fn decode_vm_badge_image_async(&mut self, vm_id: String, path: PathBuf, ctx: egui::Context) {
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = store::decode_image_file_to_square_rgba(&path);
+            let _ = tx.send(WorkerMsg::VmBadgeImageDecoded { vm_id, res });
+        });
+    }
+
+    /// 异步落盘或移除自定义虚拟机图标 PNG
+    pub fn save_vm_badge_image_async(
+        &mut self,
+        vm_id: String,
+        rgba_opt: Option<(u32, u32, Vec<u8>)>,
+        remove: bool,
+        ctx: egui::Context,
+    ) {
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = if remove {
+                store::remove_vm_badge_image(&vm_id);
+                Ok(())
+            } else if let Some((w, h, rgba)) = rgba_opt {
+                store::save_vm_badge_rgba(&vm_id, w, h, &rgba)
+            } else {
+                Ok(())
+            };
+            let _ = tx.send(WorkerMsg::VmBadgeSaved { vm_id, res });
+        });
+    }
+
+    /// 异步清理虚拟机残留 RDP 凭据（避免 UI 线程同步调用 Win32 CredDeleteW）
+    pub fn clear_vm_rdp_credentials_async(&mut self, vm: VmRecord, ctx: egui::Context) {
+        let vm_name = vm.name.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = rdp_engine::clear_vm_rdp_credentials(&vm);
+            let _ = tx.send(WorkerMsg::CredentialsCleared { vm_name, res });
+        });
+    }
+
+    pub fn toggle_pin_app(&mut self, vm_id: &str, alias: &str) {
+        let mut msg = None;
+        if let Some(vm_mut) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+            if let Some(a) = vm_mut.published_apps.iter_mut().find(|x| x.alias == alias) {
+                a.pinned = !a.pinned;
+                msg = Some(if a.pinned {
+                    format!("已收藏置顶「{}」", a.name)
+                } else {
+                    format!("已取消收藏「{}」", a.name)
+                });
+            }
+        }
+        self.save_store_checked();
+        if let Some(m) = msg {
+            self.push_log(LogLevel::Info, m);
+        }
+    }
+
+    pub fn copy_rdp_for_app(&mut self, ctx: &egui::Context, vm: &VmRecord, pa: &PublishedApp) {
+        let preset = rdp_engine::resolve_preset(&self.store, vm);
+        let ip = if vm.last_ip.is_empty() {
+            "127.0.0.1"
+        } else {
+            &vm.last_ip
+        };
+        let rdp_txt = rdp_engine::build_rdp_text(ip, vm, pa, &preset);
+        ctx.copy_text(rdp_txt);
+        self.push_log(
+            LogLevel::Info,
+            format!("已复制「{}」的完整 RDP 配置到剪贴板", pa.name),
+        );
+    }
+
+    pub fn open_edit_app(&mut self, vm_id: &str, pa: &PublishedApp) {
+        self.edit_app_modal = Some(EditAppModal {
+            vm_id: vm_id.to_string(),
+            alias: pa.alias.clone(),
+            name: pa.name.clone(),
+            path: pa.path.clone(),
+            cmdline: pa.cmdline.clone(),
+        });
+    }
+
+    /// 开启并初始化本机 RDP 免安全警告自动签名（生成自签证书并请求一次管理员授权信任）
+    pub fn enable_rdp_signing(&mut self, ctx: egui::Context) {
+        if self.jobs.is_global_busy() {
+            return;
+        }
+        self.jobs.inc_global();
+        self.push_log(
+            LogLevel::Info,
+            "正在初始化本机自签证书与系统发布者信任（请在 UAC 弹窗点击「是」）...",
+        );
+        self.spawn_worker(ctx, |tx, _| {
+            let res = rdp_engine::setup_rdp_auto_signing();
+            let _ = tx.send(WorkerMsg::RdpSignSetupDone(res));
+        });
+    }
+
+    /// 仅关闭 RDP 自动签名（保留已注册的本机证书，方便随时重新秒开）
+    pub fn disable_rdp_signing(&mut self) {
+        self.store.rdp_sign_enabled = false;
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Info,
+                "已关闭 RemoteApp 自动签名（下次启动将恢复系统默认提示）",
+            );
+        }
+    }
+
+    /// 在已有本机证书的前提下直接重新开启自动签名（无需重复 UAC）
+    pub fn resume_rdp_signing(&mut self) {
+        if rdp_engine::is_valid_sha1_hex(&self.store.rdp_sign_sha1) {
+            self.store.rdp_sign_enabled = true;
+            if self.save_store_checked() {
+                self.push_log(
+                    LogLevel::Success,
+                    tr(
+                        "已重新开启 RemoteApp 自动签名（使用已安装的本机专属证书）",
+                        "Re-enabled RemoteApp auto-signing using existing local certificate",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// 彻底关闭并卸载清理本机自签证书与 TrustedCertThumbprints 注册表信任项
+    pub fn uninstall_rdp_signing(&mut self, ctx: egui::Context) {
+        if self.jobs.is_global_busy() {
+            return;
+        }
+        self.jobs.inc_global();
+        self.push_log(
+            LogLevel::Info,
+            "正在清理本机自签证书与系统信任指纹（请在 UAC 弹窗点击「是」）...",
+        );
+        let sha256 = self.store.rdp_sign_sha256.clone();
+        let sha1 = self.store.rdp_sign_sha1.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = rdp_engine::uninstall_rdp_auto_signing(&sha256, &sha1);
+            let _ = tx.send(WorkerMsg::RdpSignUninstallDone(res));
+        });
+    }
+
+    fn ensure_tray_active(&mut self, ctx: &egui::Context) {
+        let snap = TraySnapshot::from_store(&self.store, &self.state_map);
+        let sig = TraySnapshot::compute_signature(&self.store, &self.state_map);
+        self.tray_dirty = false;
+        if let Some(ref tray) = self.tray {
+            tray.update_snapshot(snap);
+            self.last_tray_snapshot_sig = sig;
+            return;
+        }
+        let tray = TrayController::start(
+            self.main_hwnd.unwrap_or(0),
+            ctx.clone(),
+            snap,
+            self.allow_real_exit.clone(),
+        );
+        self.tray = Some(tray);
+        self.last_tray_snapshot_sig = sig;
+    }
+
+    fn sync_tray_snapshot_if_needed(&mut self) {
+        if !self.tray_dirty {
+            return;
+        }
+        self.tray_dirty = false;
+        let Some(ref tray) = self.tray else {
+            return;
+        };
+        let sig = TraySnapshot::compute_signature(&self.store, &self.state_map);
+        if sig != self.last_tray_snapshot_sig {
+            tray.update_snapshot(TraySnapshot::from_store(&self.store, &self.state_map));
+            self.last_tray_snapshot_sig = sig;
+        }
+    }
+
+    /// 立即生效并持久化「最小化到系统托盘与速启」设置
+    pub fn set_minimize_to_tray(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.store.minimize_to_tray = enabled;
+        if enabled {
+            self.ensure_tray_active(ctx);
+        } else {
+            if let Some(mut tray) = self.tray.take() {
+                tray.shutdown();
+            }
+            self.hidden_in_tray = false;
+        }
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Success,
+                if enabled {
+                    "已开启系统托盘与速启：右键托盘可快速启动应用或控制虚拟机，关闭窗口将收进托盘"
+                } else {
+                    "已关闭系统托盘驻留：点击窗口关闭将直接退出程序"
+                },
+            );
+        }
+    }
+
+    /// 立即生效并持久化「开机自动启动」设置（同步写入/清理 HKCU\...\Run 启动项）
+    pub fn set_autostart_enabled(&mut self, enabled: bool) {
+        match win_api::sync_windows_autostart(enabled) {
+            Ok(()) => {
+                self.store.autostart_enabled = enabled;
+                if self.save_store_checked() {
+                    self.push_log(
+                        LogLevel::Success,
+                        if enabled {
+                            "已开启开机自动启动（已持久化写入当前用户启动项）"
+                        } else {
+                            "已关闭开机自动启动并清理系统启动项"
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("设置开机自启失败：{}", e));
+            }
+        }
+    }
+
+    /// 立即生效并持久化「开机自启时静默进入托盘」设置
+    pub fn set_autostart_silent(&mut self, enabled: bool) {
+        self.store.autostart_silent = enabled;
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Info,
+                if enabled {
+                    "开机自启时将静默驻留系统托盘，不弹出主窗口"
+                } else {
+                    "开机自启时将正常显示主窗口"
+                },
+            );
+        }
+    }
+
+    /// 将主窗口优雅收进系统托盘并回收闲置内存（同步通知 Win32 与 winit 隐藏状态，避免状态脱节）
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.ensure_tray_active(ctx);
+        self.sync_tray_snapshot_if_needed();
+        self.hidden_in_tray = true;
+        self.release_candidate_textures();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(hwnd) = self.main_hwnd {
+            win_api::hide_window_hwnd(hwnd);
+        }
+        self.window_cloak.reveal_now();
+        trim_process_working_set();
+    }
+
+    fn apply_boot_ip_ready(&mut self, vm_id: &str, ip: Option<String>) {
+        let Some(new_ip) = ip else {
+            return;
+        };
+        if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+            let vm_name = vm.name.clone();
+            vm.last_ip = new_ip.clone();
+            let _ = store::save_store(&self.store);
+            self.tray_dirty = true;
+            self.push_log(
+                LogLevel::Success,
+                format!("「{}」网络已就绪，获取到最新 IP：{}", vm_name, new_ip),
+            );
+        }
+    }
+
+    fn poll_tray_events(&mut self, ctx: &egui::Context) -> bool {
+        let mut events = Vec::new();
+        if let Some(ref tray) = self.tray {
+            while let Some(ev) = tray.try_recv() {
+                events.push(ev);
+            }
+        }
+        let mut exit_now = false;
+        for ev in events {
+            match ev {
+                TrayEvent::ShowMain => {
+                    self.hidden_in_tray = false;
+                    self.pending_initial_hide_frames = 0;
+                    self.window_cloak.reveal_and_show();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.last_scan_instant.elapsed() > Duration::from_secs(10) {
+                        self.scan_local_vms(ctx.clone(), true);
+                    }
+                }
+                TrayEvent::PowerDone {
+                    vmx_path,
+                    action,
+                    res,
+                } => match res {
+                    Ok(msg) => {
+                        let key = normalize_vmx_key(&vmx_path);
+                        self.state_map.insert(key, action.next_run_state());
+                        self.tray_dirty = true;
+                        self.push_log(LogLevel::Success, format!("托盘操作：{}", msg));
+                    }
+                    Err(e) => {
+                        self.push_log(LogLevel::Error, format!("托盘电源操作失败：{}", e));
+                    }
+                },
+                TrayEvent::BootIpReady { vm_id, ip } => self.apply_boot_ip_ready(&vm_id, ip),
+                TrayEvent::BatchPowerDone(res) => match res {
+                    Ok(msg) => self.push_log(LogLevel::Success, msg),
+                    Err(e) => self.push_log(LogLevel::Warn, e),
+                },
+                TrayEvent::RequestExit => {
+                    self.allow_real_exit.store(true, Ordering::SeqCst);
+                    if let Some(mut tray) = self.tray.take() {
+                        tray.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                    exit_now = true;
+                }
+            }
+        }
+        exit_now
+    }
+
+    pub fn scan_local_vms(&mut self, ctx: egui::Context, silent: bool) {
+        if self.jobs.is_global_busy() {
+            return;
+        }
+        self.jobs.inc_global();
+        self.last_scan_instant = Instant::now();
+        if !silent {
+            self.push_log(
+                LogLevel::Info,
+                tr(
+                    "正在扫描本机 VMware 虚拟机与实时运行状态...",
+                    "Scanning local VMware virtual machines and live states...",
+                ),
+            );
+        }
+        let custom = self.store.custom_vmrun_path.clone();
+        let known_paths: Vec<String> = self.store.vms.iter().map(|v| v.vmx_path.clone()).collect();
+        let tray_snap = self.tray.as_ref().map(|t| t.snapshot_handle());
+        self.spawn_worker(ctx, move |tx, _| {
+            let (scanned, known_states) =
+                vmware_bridge::discover_and_refresh_vms(&custom, &known_paths);
+            if let Some(snap) = tray_snap {
+                if let Ok(mut g) = snap.lock() {
+                    Arc::make_mut(&mut *g).update_vm_states_from_known(&known_states);
+                }
+            }
+            let _ = tx.send(WorkerMsg::VmsScanned {
+                scanned,
+                known_states,
+                silent,
+            });
+        });
+    }
+
+    pub fn trigger_power_for_vm(
+        &mut self,
+        vm: VmRecord,
+        action: VmPowerAction,
+        ctx: egui::Context,
+    ) {
+        if self.is_vm_busy(&vm.id) {
+            self.push_log(
+                LogLevel::Warn,
+                if i18n::is_en() {
+                    format!("'{}' already has a background task running; please wait", vm.name)
+                } else {
+                    format!("「{}」当前已有后台任务正在执行，请稍候", vm.name)
+                },
+            );
+            return;
+        }
+        let desc = match action {
+            VmPowerAction::StartHeadless => tr("后台无头开机", "headless start"),
+            VmPowerAction::StartGui => tr("窗口模式开机", "windowed start"),
+            VmPowerAction::Suspend => tr("挂起", "suspend"),
+            VmPowerAction::ShutdownSoft => tr("安全关机", "graceful shutdown"),
+            VmPowerAction::PowerOffHard => tr("强制断电", "force power off"),
+            VmPowerAction::Restart => tr("重启", "restart"),
+        };
+        self.jobs.inc_vm(&vm.id);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Running {} on '{}'...", desc, vm.name)
+            } else {
+                format!("正在对「{}」执行{}...", vm.name, desc)
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        let vm_id = vm.id.clone();
+        let vmx = vm.vmx_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = vmware_bridge::vm_power_control(&custom, &vmx, action);
+            let _ = tx.send(WorkerMsg::PowerDone {
+                vm_id,
+                vmx_path: vmx,
+                action,
+                res,
+            });
+        });
+    }
+
+    fn require_password_or_redirect(&mut self, vm: &VmRecord, action_desc: &str) -> bool {
+        if vm.password.is_empty() {
+            self.active_tab = ActiveTab::Vm(vm.id.clone());
+            self.set_subview(&vm.id, VmSubView::Settings);
+            self.push_log(
+                LogLevel::Warn,
+                if i18n::is_en() {
+                    format!("Enter the administrator password for '{}' before {}", vm.name, action_desc)
+                } else {
+                    format!("请先填写「{}」的管理员密码后再{}", vm.name, action_desc)
+                },
+            );
+            return false;
+        }
+        true
+    }
+
+    fn sync_published_for_vm(&mut self, vm: VmRecord, ctx: egui::Context) {
+        if self.is_vm_busy(&vm.id)
+            || !self.require_password_or_redirect(&vm, tr("同步应用", "syncing apps"))
+        {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Syncing published apps and icons from '{}'...", vm.name)
+            } else {
+                format!("正在同步「{}」已发布应用与原生图标...", vm.name)
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let mut updated_icon_aliases = Vec::new();
+            let res = vmware_bridge::guest_fetch_published_apps(&custom, &vm).map(|mut apps| {
+                // 图标落盘下沉至后台线程，避免主线程同步写大量 PNG/ICO
+                for a in &mut apps {
+                    if a.icon_png_b64.is_some() {
+                        let _ = store::save_icon_assets(&vm.id, &a.alias, &a.icon_png_b64);
+                        updated_icon_aliases.push(a.alias.clone());
+                        a.icon_png_b64 = None;
+                    }
+                }
+                apps
+            });
+            let _ = tx.send(WorkerMsg::PublishedSynced {
+                vm_id: vm.id,
+                updated_icon_aliases,
+                res,
+            });
+        });
+    }
+
+    pub fn sync_published(&mut self, ctx: egui::Context) {
+        if let Some(vm) = self.active_vm().cloned() {
+            self.sync_published_for_vm(vm, ctx);
+        }
+    }
+
+    fn scan_candidates_for_vm(&mut self, vm: VmRecord, ctx: egui::Context) {
+        if self.is_vm_busy(&vm.id)
+            || !self.require_password_or_redirect(&vm, tr("扫描虚拟机软件", "scanning guest software"))
+        {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.set_subview(&vm.id, VmSubView::Discover);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Scanning Desktop and Start Menu apps in '{}'...", vm.name)
+            } else {
+                format!("正在扫描「{}」桌面与开始菜单软件...", vm.name)
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = vmware_bridge::guest_scan_candidates(&custom, &vm);
+            let _ = tx.send(WorkerMsg::CandidatesScanned { vm_id: vm.id, res });
+        });
+    }
+
+    pub fn scan_candidates(&mut self, ctx: egui::Context) {
+        if let Some(vm) = self.active_vm().cloned() {
+            self.scan_candidates_for_vm(vm, ctx);
+        }
+    }
+
+    pub fn run_health_for_vm(&mut self, vm: VmRecord, auto_fix: bool, ctx: egui::Context) {
+        if self.is_vm_busy(&vm.id)
+            || !self.require_password_or_redirect(&vm, tr("执行环境检测", "running health checks"))
+        {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.set_subview(&vm.id, VmSubView::Health);
+        self.push_log(
+            LogLevel::Info,
+            if auto_fix {
+                if i18n::is_en() {
+                    format!("Auto-fixing RDP, port, service, and firewall on '{}'...", vm.name)
+                } else {
+                    format!("正在一键修复「{}」的 RDP、监听端口、服务与防火墙...", vm.name)
+                }
+            } else if i18n::is_en() {
+                format!("Running 7-point RemoteApp health check on '{}'...", vm.name)
+            } else {
+                format!("正在对「{}」执行 7 项 RemoteApp 环境深度检测...", vm.name)
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = if auto_fix {
+                vmware_bridge::guest_auto_fix(&custom, &vm)
+            } else {
+                vmware_bridge::guest_health_check(&custom, &vm)
+            };
+            let _ = tx.send(WorkerMsg::HealthResult { vm_id: vm.id, res });
+        });
+    }
+
+    pub fn run_health(&mut self, auto_fix: bool, ctx: egui::Context) {
+        if let Some(vm) = self.active_vm().cloned() {
+            self.run_health_for_vm(vm, auto_fix, ctx);
+        }
+    }
+
+    pub fn publish_apps_batch(&mut self, vm: VmRecord, apps: Vec<PublishedApp>, ctx: egui::Context) {
+        self.publish_apps_batch_with_opts(vm, apps, HashSet::new(), ctx);
+    }
+
+    pub fn publish_apps_batch_with_opts(
+        &mut self,
+        vm: VmRecord,
+        mut apps: Vec<PublishedApp>,
+        skip_icon_aliases: HashSet<String>,
+        ctx: egui::Context,
+    ) {
+        if apps.is_empty()
+            || self.is_vm_busy(&vm.id)
+            || !self.require_password_or_redirect(&vm, tr("添加应用", "publish apps"))
+        {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Publishing {} app(s) to '{}'...", apps.len(), vm.name)
+            } else {
+                format!("正在向「{}」添加 {} 个应用...", vm.name, apps.len())
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res =
+                vmware_bridge::guest_publish_apps_batch(&custom, &vm, &apps, &skip_icon_aliases);
+            if let Ok(ref outcome) = res {
+                // 图标落盘下沉至后台线程
+                for app in &mut apps {
+                    if app.icon_png_b64.is_none() {
+                        if let Some(b64) = outcome.extracted_icons.get(&app.alias) {
+                            app.icon_png_b64 = Some(b64.clone());
+                        }
+                    }
+                    if app.icon_png_b64.is_some() {
+                        let _ = store::save_icon_assets(&vm.id, &app.alias, &app.icon_png_b64);
+                        app.icon_png_b64 = None;
+                    }
+                }
+            }
+            let _ = tx.send(WorkerMsg::AppsBatchPublished {
+                vm_id: vm.id,
+                apps,
+                res,
+            });
+        });
+    }
+
+    pub fn delete_published_batch(
+        &mut self,
+        vm_id: String,
+        aliases: Vec<String>,
+        ctx: egui::Context,
+    ) {
+        let Some(vm) = self.store.vms.iter().find(|v| v.id == vm_id).cloned() else {
+            return;
+        };
+        if aliases.is_empty()
+            || self.is_vm_busy(&vm.id)
+            || !self.require_password_or_redirect(&vm, tr("移除应用", "removing apps"))
+        {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Removing {} app(s) from '{}'...", aliases.len(), vm.name)
+            } else {
+                format!("正在从「{}」移除 {} 个应用...", vm.name, aliases.len())
+            },
+        );
+        let custom = self.store.custom_vmrun_path.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = vmware_bridge::guest_delete_apps_batch(&custom, &vm, &aliases);
+            if res.is_ok() {
+                for a in &aliases {
+                    store::cleanup_app_files(&vm.id, a);
+                }
+            }
+            let _ = tx.send(WorkerMsg::AppsDeleted {
+                vm_id: vm.id,
+                aliases,
+                res,
+            });
+        });
+    }
+
+    fn launch_with_wake(&mut self, vm: VmRecord, kind: LaunchKind, ctx: egui::Context) {
+        if self.is_vm_busy(&vm.id) {
+            let msg = match kind {
+                LaunchKind::RemoteApp(_) => {
+                    if i18n::is_en() {
+                        format!("'{}' is busy with another task; please wait", vm.name)
+                    } else {
+                        format!("「{}」正在执行其他任务，请稍后再启动应用", vm.name)
+                    }
+                }
+                LaunchKind::FullDesktop => {
+                    if i18n::is_en() {
+                        format!("'{}' is busy with another task; please wait", vm.name)
+                    } else {
+                        format!("「{}」正在执行其他任务，请稍候", vm.name)
+                    }
+                }
+            };
+            self.push_log(LogLevel::Warn, msg);
+            return;
+        }
+        let store_snap = build_lightweight_launch_store(&self.store, &vm);
+        self.jobs.inc_vm(&vm.id);
+        let start_msg = match &kind {
+            LaunchKind::RemoteApp(app) => {
+                if i18n::is_en() {
+                    format!("Launching '{}' ({})...", app.name, vm.name)
+                } else {
+                    format!("正在启动「{}」({})...", app.name, vm.name)
+                }
+            }
+            LaunchKind::FullDesktop => {
+                if i18n::is_en() {
+                    format!("Connecting full desktop of '{}'...", vm.name)
+                } else {
+                    format!("正在连接「{}」完整远程桌面...", vm.name)
+                }
+            }
+        };
+        self.push_log(LogLevel::Info, start_msg);
+
+        self.spawn_worker(ctx, move |tx, ctx_ref| {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_ref.clone();
+            let wake_res = vmware_bridge::ensure_vm_awake_and_get_ip(
+                &store_snap.custom_vmrun_path,
+                &vm,
+                None,
+                move |msg| {
+                    let _ = tx_p.send(WorkerMsg::Progress(msg));
+                    ctx_p.request_repaint();
+                },
+            );
+            let done_msg = match wake_res {
+                Ok(ip) => match kind {
+                    LaunchKind::RemoteApp(app) => {
+                        let alias = app.alias.clone();
+                        let r = rdp_engine::launch_app(&store_snap, &vm, &ip, &app).map(|_| {
+                            if i18n::is_en() {
+                                format!(
+                                    "Launched '{}' ({} · {}:{})",
+                                    app.name, vm.name, ip, vm.rdp_port
+                                )
+                            } else {
+                                format!(
+                                    "已无缝启动「{}」({} · {}:{})",
+                                    app.name, vm.name, ip, vm.rdp_port
+                                )
+                            }
+                        });
+                        WorkerMsg::LaunchDone {
+                            vm_id: vm.id,
+                            app_alias: Some(alias),
+                            new_ip: Some(ip),
+                            res: r,
+                        }
+                    }
+                    LaunchKind::FullDesktop => {
+                        let r = rdp_engine::launch_full_desktop(&store_snap, &vm, &ip).map(|_| {
+                            if i18n::is_en() {
+                                format!(
+                                    "Opened full desktop of '{}' ({}:{})",
+                                    vm.name, ip, vm.rdp_port
+                                )
+                            } else {
+                                format!("已打开「{}」完整桌面 ({}:{})", vm.name, ip, vm.rdp_port)
+                            }
+                        });
+                        WorkerMsg::LaunchDone {
+                            vm_id: vm.id,
+                            app_alias: None,
+                            new_ip: Some(ip),
+                            res: r,
+                        }
+                    }
+                },
+                Err(e) => WorkerMsg::LaunchDone {
+                    vm_id: vm.id,
+                    app_alias: None,
+                    new_ip: None,
+                    res: Err(e),
+                },
+            };
+            let _ = tx.send(done_msg);
+        });
+    }
+
+    pub fn launch_app_for_vm(&mut self, vm: VmRecord, app: PublishedApp, ctx: egui::Context) {
+        self.launch_with_wake(vm, LaunchKind::RemoteApp(app), ctx);
+    }
+
+    pub fn launch_full_desktop_for_vm(&mut self, vm: VmRecord, ctx: egui::Context) {
+        self.launch_with_wake(vm, LaunchKind::FullDesktop, ctx);
+    }
+
+    /// 后台创建单个或批量动态唤醒桌面快捷方式（指向 --launch，无需虚拟机先开机）
+    pub fn spawn_create_shortcuts(
+        &mut self,
+        vm: VmRecord,
+        apps: Vec<PublishedApp>,
+        ctx: egui::Context,
+    ) {
+        if apps.is_empty() || self.is_vm_busy(&vm.id) {
+            return;
+        }
+        self.jobs.inc_vm(&vm.id);
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!(
+                    "Creating {} auto-wake desktop shortcut(s) for '{}'...",
+                    apps.len(),
+                    vm.name
+                )
+            } else {
+                format!("正在为「{}」创建 {} 个动态唤醒桌面快捷方式...", vm.name, apps.len())
+            },
+        );
+        let vm_id = vm.id.clone();
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = rdp_engine::create_desktop_shortcuts(&vm, &apps).map(|paths| {
+                if paths.len() == 1 {
+                    if i18n::is_en() {
+                        format!("Created desktop shortcut: {}", paths[0].display())
+                    } else {
+                        format!("已生成动态唤醒桌面快捷方式：{}", paths[0].display())
+                    }
+                } else if i18n::is_en() {
+                    format!(
+                        "Created {} auto-wake desktop shortcuts on your desktop",
+                        paths.len()
+                    )
+                } else {
+                    format!(
+                        "已在桌面批量生成 {} 个动态唤醒快捷方式（支持自动唤醒与动态 IP）",
+                        paths.len()
+                    )
+                }
+            });
+            let _ = tx.send(WorkerMsg::ShortcutDone { vm_id, res });
+        });
+    }
+
+    fn handle_vms_scanned(
+        &mut self,
+        scanned: Vec<ScannedVm>,
+        known_states: HashMap<String, (VmRunState, Option<String>)>,
+        silent: bool,
+    ) {
+        self.jobs.dec_global();
+        self.state_map.clear();
+        for (k, (st, _)) in &known_states {
+            self.state_map.insert(k.clone(), *st);
+        }
+        for s in &scanned {
+            self.state_map
+                .insert(normalize_vmx_key(&s.vmx_path), s.run_state);
+        }
+
+        let total = scanned.len();
+        let running_cnt = scanned
+            .iter()
+            .filter(|x| x.run_state == VmRunState::Running)
+            .count();
+
+        let store_dirty = merge_scanned_vms_into_store(&mut self.store, &scanned, &known_states);
+        self.rebuild_known_vmx_keys();
+        self.scanned_cache = scanned;
+        self.tray_dirty = true;
+
+        if store_dirty {
+            let _ = store::save_store(&self.store);
+        }
+        if !silent {
+            self.push_log(
+                LogLevel::Success,
+                if i18n::is_en() {
+                    format!(
+                        "Ready · Detected {} local VM(s) ({} running), {} managed",
+                        total,
+                        running_cnt,
+                        self.store.vms.len()
+                    )
+                } else {
+                    format!(
+                        "就绪 · 本机扫描到 {} 台虚拟机（{} 台运行中），库中已管理 {} 台",
+                        total,
+                        running_cnt,
+                        self.store.vms.len()
+                    )
+                },
+            );
+        }
+    }
+
+    fn handle_power_done(
+        &mut self,
+        ctx: &egui::Context,
+        vm_id: String,
+        vmx_path: String,
+        action: VmPowerAction,
+        res: Result<String, String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        match res {
+            Ok(msg) => {
+                let key = normalize_vmx_key(&vmx_path);
+                let next_st = action.next_run_state();
+                self.state_map.insert(key, next_st);
+                self.tray_dirty = true;
+                if next_st == VmRunState::Running {
+                    let custom = self.store.custom_vmrun_path.clone();
+                    let gen = self.jobs.next_boot_ip_gen(&vm_id);
+                    let id_c = vm_id.clone();
+                    let vmx_c = vmx_path.clone();
+                    self.spawn_worker(ctx.clone(), move |tx, _| {
+                        let ip = vmware_bridge::wait_for_guest_ip_after_boot(&custom, &vmx_c);
+                        let _ = tx.send(WorkerMsg::BootIpReady {
+                            vm_id: id_c,
+                            gen,
+                            ip,
+                        });
+                    });
+                }
+                self.push_log(LogLevel::Success, msg);
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("电源操作失败：{}", e)),
+        }
+    }
+
+    fn handle_published_synced(
+        &mut self,
+        vm_id: String,
+        updated_icon_aliases: Vec<String>,
+        res: Result<Vec<PublishedApp>, String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        match res {
+            Ok(mut apps) => {
+                let cnt = apps.len();
+                for alias in &updated_icon_aliases {
+                    self.icons.invalidate_pub(&vm_id, alias);
+                }
+                if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+                    merge_synced_published_apps(&vm.published_apps, &mut apps);
+                    vm.published_apps = apps;
+                }
+                self.save_store_checked();
+                self.push_log(
+                    LogLevel::Success,
+                    if i18n::is_en() {
+                        format!("Sync complete: {} published RemoteApp(s)", cnt)
+                    } else {
+                        format!("同步完成：共获取 {} 个 RemoteApp", cnt)
+                    },
+                );
+            }
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Sync failed: {}", e)
+                } else {
+                    format!("同步失败：{}", e)
+                },
+            ),
+        }
+    }
+
+    fn handle_candidates_scanned(
+        &mut self,
+        vm_id: String,
+        res: Result<CandidateScanResult, String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        match res {
+            Ok(scan_res) => {
+                let cnt = scan_res.items.len();
+                let trunc = scan_res.truncated;
+                self.icons.release_vm_candidates(&vm_id);
+                self.candidates_by_vm.insert(vm_id.clone(), scan_res);
+                self.scan_epoch = self.scan_epoch.wrapping_add(1);
+                self.vm_ui_mut(&vm_id).selected_candidates.clear();
+                if trunc {
+                    self.push_log(
+                        LogLevel::Warn,
+                        if i18n::is_en() {
+                            format!(
+                                "Scan complete: {} apps found (capped; filter or enter EXE path manually)",
+                                cnt
+                            )
+                        } else {
+                            format!(
+                                "扫描完成：找到 {} 个软件（已达上限截断，可通过搜索筛选或手动输入 EXE 路径添加）",
+                                cnt
+                            )
+                        },
+                    );
+                } else {
+                    self.push_log(
+                        LogLevel::Success,
+                        if i18n::is_en() {
+                            format!("Scan complete: {} discoverable app(s) found", cnt)
+                        } else {
+                            format!("扫描完成：共找到 {} 个可添加软件", cnt)
+                        },
+                    );
+                }
+            }
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Scan failed: {}", e)
+                } else {
+                    format!("扫描失败：{}", e)
+                },
+            ),
+        }
+    }
+
+    fn handle_apps_batch_published(
+        &mut self,
+        vm_id: String,
+        apps: Vec<PublishedApp>,
+        res: Result<PublishBatchOutcome, String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        match res {
+            Ok(outcome) => {
+                let cnt = apps.len();
+                if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+                    for app in apps {
+                        self.icons.invalidate_pub(&vm.id, &app.alias);
+                        vm.published_apps.retain(|x| x.alias != app.alias);
+                        vm.published_apps.push(app);
+                    }
+                }
+                self.vm_ui_mut(&vm_id).selected_candidates.clear();
+                self.save_store_checked();
+                if !outcome.missing_paths.is_empty() {
+                    self.push_log(
+                        LogLevel::Warn,
+                        if i18n::is_en() {
+                            format!(
+                                "Published {} app(s), but missing path(s) detected in VM: {}",
+                                cnt,
+                                outcome.missing_paths.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "已写入 {} 个应用，但检测到虚拟机内路径不存在：{}",
+                                cnt,
+                                outcome.missing_paths.join("、")
+                            )
+                        },
+                    );
+                } else {
+                    self.push_log(
+                        LogLevel::Success,
+                        if i18n::is_en() {
+                            format!("Published {} app(s) to VM", cnt)
+                        } else {
+                            format!("已成功添加 {} 个应用到虚拟机", cnt)
+                        },
+                    );
+                }
+            }
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Publish failed: {}", e)
+                } else {
+                    format!("添加失败：{}", e)
+                },
+            ),
+        }
+    }
+
+    fn handle_apps_deleted(
+        &mut self,
+        vm_id: String,
+        aliases: Vec<String>,
+        res: Result<(), String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        match res {
+            Ok(()) => {
+                let del_set: HashSet<String> = aliases.iter().cloned().collect();
+                if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+                    vm.published_apps.retain(|x| !del_set.contains(&x.alias));
+                }
+                for a in &aliases {
+                    self.icons.invalidate_pub(&vm_id, a);
+                }
+                let ui_st = self.vm_ui.entry(vm_id.clone()).or_default();
+                cleanup_selection_after_apps_deleted(
+                    &vm_id,
+                    &del_set,
+                    &mut self.global_selected_app,
+                    &mut self.global_selected_apps,
+                    ui_st,
+                );
+                self.save_store_checked();
+                self.push_log(
+                    LogLevel::Success,
+                    if i18n::is_en() {
+                        format!("Removed {} RemoteApp(s) and cleaned local cache", aliases.len())
+                    } else {
+                        format!("已移除 {} 个 RemoteApp 并清理本地缓存", aliases.len())
+                    },
+                );
+            }
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Remove failed: {}", e)
+                } else {
+                    format!("移除失败：{}", e)
+                },
+            ),
+        }
+    }
+
+    fn handle_launch_done(
+        &mut self,
+        vm_id: String,
+        app_alias: Option<String>,
+        new_ip: Option<String>,
+        res: Result<String, String>,
+    ) {
+        self.jobs.dec_vm(&vm_id);
+        let mut dirty = false;
+        if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
+            if let Some(ip) = new_ip {
+                vm.last_ip = ip;
+                self.state_map
+                    .insert(normalize_vmx_key(&vm.vmx_path), VmRunState::Running);
+                dirty = true;
+            }
+            if let Some(alias) = app_alias {
+                if res.is_ok() {
+                    if let Some(a) = vm.published_apps.iter_mut().find(|x| x.alias == alias) {
+                        a.last_launched_ts = now_unix_secs();
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.tray_dirty = true;
+            let _ = store::save_store(&self.store);
+        }
+        match res {
+            Ok(msg) => self.push_log(LogLevel::Success, msg),
+            Err(e) => self.push_log(
+                LogLevel::Error,
+                if i18n::is_en() {
+                    format!("Launch failed: {}", e)
+                } else {
+                    format!("启动失败：{}", e)
+                },
+            ),
+        }
+    }
+
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::VmsScanned {
+                    scanned,
+                    known_states,
+                    silent,
+                } => self.handle_vms_scanned(scanned, known_states, silent),
+                WorkerMsg::PowerDone {
+                    vm_id,
+                    vmx_path,
+                    action,
+                    res,
+                } => self.handle_power_done(ctx, vm_id, vmx_path, action, res),
+                WorkerMsg::BootIpReady { vm_id, gen, ip } => {
+                    if self.jobs.is_current_boot_ip_gen(&vm_id, gen) {
+                        self.apply_boot_ip_ready(&vm_id, ip);
+                    }
+                }
+                WorkerMsg::PublishedSynced {
+                    vm_id,
+                    updated_icon_aliases,
+                    res,
+                } => self.handle_published_synced(vm_id, updated_icon_aliases, res),
+                WorkerMsg::CandidatesScanned { vm_id, res } => {
+                    self.handle_candidates_scanned(vm_id, res);
+                }
+                WorkerMsg::HealthResult { vm_id, res } => {
+                    self.jobs.dec_vm(&vm_id);
+                    match res {
+                        Ok(items) => {
+                            let fails = items.iter().filter(|x| x.level != "ok").count();
+                            self.health_by_vm.insert(vm_id, items);
+                            if fails == 0 {
+                                self.push_log(
+                                    LogLevel::Success,
+                                    tr(
+                                        "环境检测完成：全部 7 项检测均通过",
+                                        "Health check complete: all 7 checks passed",
+                                    ),
+                                );
+                            } else {
+                                self.push_log(
+                                    LogLevel::Warn,
+                                    if i18n::is_en() {
+                                        format!("Health check complete: {} issue(s) or warning(s) found", fails)
+                                    } else {
+                                        format!("环境检测完成：发现 {} 项异常或注意事项", fails)
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => self.push_log(
+                            LogLevel::Error,
+                            if i18n::is_en() {
+                                format!("Health check/fix failed: {}", e)
+                            } else {
+                                format!("检测/修复失败：{}", e)
+                            },
+                        ),
+                    }
+                }
+                WorkerMsg::AppsBatchPublished { vm_id, apps, res } => {
+                    self.handle_apps_batch_published(vm_id, apps, res);
+                }
+                WorkerMsg::AppsDeleted {
+                    vm_id,
+                    aliases,
+                    res,
+                } => self.handle_apps_deleted(vm_id, aliases, res),
+                WorkerMsg::ShortcutDone { vm_id, res } => {
+                    self.jobs.dec_vm(&vm_id);
+                    match res {
+                        Ok(msg) => self.push_log(LogLevel::Success, msg),
+                        Err(e) => self.push_log(LogLevel::Error, format!("创建快捷方式失败：{}", e)),
+                    }
+                }
+                WorkerMsg::Progress(line) => {
+                    self.last_status = LogEntry {
+                        time_label: format_local_hms(),
+                        level: LogLevel::Info,
+                        message: line,
+                    };
+                }
+                WorkerMsg::LaunchDone {
+                    vm_id,
+                    app_alias,
+                    new_ip,
+                    res,
+                } => self.handle_launch_done(vm_id, app_alias, new_ip, res),
+                WorkerMsg::RdpSignSetupDone(res) => {
+                    self.jobs.dec_global();
+                    match res {
+                        Ok(info) => {
+                            self.store.rdp_sign_enabled = true;
+                            self.store.rdp_sign_sha256 = info.sha256.clone();
+                            self.store.rdp_sign_sha1 = info.sha1.clone();
+                            self.save_store_checked();
+                            self.push_log(
+                                LogLevel::Success,
+                                format!(
+                                    "已开启免警告自动签名（证书 SHA-256: {}...）",
+                                    &info.sha256[..12.min(info.sha256.len())]
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Warn, format!("未能开启自动签名：{}", e));
+                        }
+                    }
+                }
+                WorkerMsg::RdpSignUninstallDone(res) => {
+                    self.jobs.dec_global();
+                    match res {
+                        Ok(()) => {
+                            self.store.rdp_sign_enabled = false;
+                            self.store.rdp_sign_sha256.clear();
+                            self.store.rdp_sign_sha1.clear();
+                            self.save_store_checked();
+                            self.push_log(
+                                LogLevel::Success,
+                                "已关闭自动签名并彻底清理本机签名证书与注册表信任项",
+                            );
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Error, format!("清理证书失败：{}", e));
+                        }
+                    }
+                }
+                WorkerMsg::VmBadgeImageDecoded { vm_id, res } => {
+                    if let Some(ref mut modal) = self.edit_vm_badge_modal {
+                        if modal.vm_id == vm_id {
+                            modal.decoding_image = false;
+                            match res {
+                                Ok(decoded) => {
+                                    modal.pending_image_rgba = Some(decoded);
+                                    modal.pending_remove_image = false;
+                                    self.icons.clear_vm_badge_preview();
+                                }
+                                Err(e) => {
+                                    self.push_log(LogLevel::Error, e);
+                                }
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::VmBadgeSaved { vm_id, res } => {
+                    self.icons.invalidate_vm_badge(&vm_id);
+                    if let Err(e) = res {
+                        self.push_log(LogLevel::Error, e);
+                    }
+                }
+                WorkerMsg::CredentialsCleared { vm_name, res } => match res {
+                    Ok(()) => {
+                        self.push_log(
+                            LogLevel::Success,
+                            format!("已清理宿主机中「{}」的残留 RDP 凭据", vm_name),
+                        );
+                    }
+                    Err(e) => self.push_log(LogLevel::Error, e),
+                },
+                WorkerMsg::VmrunDetected(detected) => {
+                    self.cached_vmrun_detect = detected;
+                }
+            }
+        }
+    }
+
+    /// 图标加载：按索引零拷贝读取已发布应用图标（拆分借用 `store` 与 `icons`，免去调用方克隆 `vm_id`/`alias`）
+    pub fn icon_tex_published_by_idx(
+        &mut self,
+        ctx: &egui::Context,
+        vm_idx: usize,
+        app_idx: usize,
+    ) -> Option<egui::TextureId> {
+        let vm = self.store.vms.get(vm_idx)?;
+        let app = vm.published_apps.get(app_idx)?;
+        self.icons.get_or_load_published(ctx, &vm.id, &app.alias)
+    }
+
+    /// 按索引零拷贝加载候选软件临时图标（拆分借用 `candidates_by_vm` 与 `icons`，免去调用方克隆 Base64）
+    pub fn icon_tex_candidate_by_idx(
+        &mut self,
+        ctx: &egui::Context,
+        vm_id: &str,
+        cand_idx: usize,
+        cache_key: &str,
+    ) -> Option<egui::TextureId> {
+        let cand = self.candidates_by_vm.get(vm_id)?.items.get(cand_idx)?;
+        self.icons.get_or_load_b64(ctx, cache_key, &cand.icon_png_b64)
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (f5, ctrl_shift_r, ctrl_f, ctrl_b, ctrl_i, esc, tab) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F5),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::R),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::B),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::I),
+                i.key_pressed(egui::Key::Escape),
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Tab),
+            )
+        });
+
+        // 1. 模态弹窗打开时屏蔽除 Esc 外的一切底层快捷键
+        if self.confirm_dialog.is_some()
+            || self.edit_app_modal.is_some()
+            || self.edit_vm_badge_modal.is_some()
+        {
+            if esc {
+                self.confirm_dialog = None;
+                self.edit_app_modal = None;
+                self.edit_vm_badge_modal = None;
+                self.icons.clear_vm_badge_preview();
+            }
+            return;
+        }
+
+        // 2. Esc 分层退出
+        if esc {
+            let any_popup_or_rename = ctx.memory(|m| m.any_popup_open())
+                || ctx.data(|d| {
+                    d.get_temp::<(usize, egui::Pos2)>(egui::Id::new(PRESET_CTX_MENU_ID_KEY))
+                        .is_some()
+                })
+                || self.preset_ui.editing_meta;
+            let (vm_sub, vm_st) = match &self.active_tab {
+                ActiveTab::Vm(id) => (Some(self.current_subview(id)), self.vm_ui.get(id)),
+                _ => (None, None),
+            };
+            match resolve_escape_action(
+                self.show_log_drawer,
+                self.narrow_inspector_open,
+                any_popup_or_rename,
+                &self.active_tab,
+                &self.global_app_search,
+                self.global_multi_select,
+                vm_sub,
+                vm_st,
+            ) {
+                EscAction::CloseLogDrawer => self.show_log_drawer = false,
+                EscAction::CloseNarrowInspector => self.narrow_inspector_open = false,
+                EscAction::BlockedByPopupOrRename | EscAction::None => {}
+                EscAction::ClearGlobalSearch => self.global_app_search.clear(),
+                EscAction::ExitGlobalMultiSelect => {
+                    self.global_multi_select = false;
+                    self.global_selected_apps.clear();
+                }
+                EscAction::ClearVmSearch(id) => self.vm_ui_mut(&id).app_search.clear(),
+                EscAction::ExitVmMultiSelect(id) => {
+                    let st = self.vm_ui_mut(&id);
+                    st.multi_select_mode = false;
+                    st.selected_app_aliases.clear();
+                }
+                EscAction::ClearDiscoverFilter(id) => self.vm_ui_mut(&id).candidate_filter.clear(),
+                EscAction::ExitDiscoverMultiSelect(id) => {
+                    let st = self.vm_ui_mut(&id);
+                    st.discover_multi_select = false;
+                    st.selected_candidates.clear();
+                }
+                EscAction::ReturnAllApps => {
+                    self.active_tab = ActiveTab::AllApps;
+                    self.persist_ui_prefs();
+                }
+            }
+            return;
+        }
+
+        // 3. Ctrl+Shift+R 全局刷新；F5 刷新当前视图
+        if ctrl_shift_r {
+            self.scan_local_vms(ctx.clone(), false);
+        } else if f5 && !ctx.wants_keyboard_input() {
+            match self.active_tab.clone() {
+                ActiveTab::Vm(ref id) => match self.current_subview(id) {
+                    VmSubView::Discover => self.scan_candidates(ctx.clone()),
+                    VmSubView::Health => self.run_health(false, ctx.clone()),
+                    _ => self.sync_published(ctx.clone()),
+                },
+                _ => self.scan_local_vms(ctx.clone(), false),
+            }
+        }
+
+        // 4. Ctrl+F 随时聚焦命令搜索栏
+        if ctrl_f {
+            match self.active_tab.clone() {
+                ActiveTab::AllApps => self.focus_search_next = true,
+                ActiveTab::Vm(id) => {
+                    let sub = self.current_subview(&id);
+                    if !matches!(sub, VmSubView::Apps | VmSubView::Discover) {
+                        self.set_subview(&id, VmSubView::Apps);
+                    }
+                    self.focus_search_next = true;
+                }
+                ActiveTab::AddVm | ActiveTab::Settings => {
+                    self.active_tab = ActiveTab::AllApps;
+                    self.focus_search_next = true;
+                }
+            }
+        }
+
+        // 5. Ctrl+B 切换导航轨宽/窄；Ctrl+I 切换右侧检视栏
+        if ctrl_b {
+            self.rail_expanded = !self.rail_expanded;
+            self.persist_ui_prefs();
+        }
+        if ctrl_i {
+            let wide = ctx.screen_rect().width() >= WIDE_INSPECTOR_THRESHOLD;
+            self.toggle_inspector(wide);
+        }
+
+        // 6. Tab 在单台 VM 视图中快捷轮切子视图（非输入状态）
+        if tab && !ctx.wants_keyboard_input() {
+            if let ActiveTab::Vm(id) = self.active_tab.clone() {
+                let next = match self.current_subview(&id) {
+                    VmSubView::Apps => VmSubView::Discover,
+                    VmSubView::Discover => VmSubView::Health,
+                    VmSubView::Health => VmSubView::Settings,
+                    VmSubView::Settings => VmSubView::Apps,
+                };
+                self.set_subview(&id, next);
+            }
+        }
+    }
+
+    fn handle_focus_auto_refresh(&mut self, ctx: &egui::Context) {
+        let hwnd_visible = self
+            .main_hwnd
+            .map(win_api::is_window_visible_hwnd)
+            .unwrap_or(true);
+        if self.hidden_in_tray && self.pending_initial_hide_frames == 0 && hwnd_visible {
+            // 若由二次启动单实例唤醒直接通过 Win32 ShowWindow 显窗，需同步刷新 winit 的 Visible 状态
+            self.hidden_in_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        let focused = hwnd_visible && ctx.input(|i| i.focused);
+        if focused {
+            if !self.was_focused && self.last_scan_instant.elapsed() > Duration::from_secs(15) {
+                self.scan_local_vms(ctx.clone(), true);
+            }
+            self.unfocused_since = None;
+            self.background_trim_done = false;
+        } else {
+            let since = *self.unfocused_since.get_or_insert_with(Instant::now);
+            if !self.background_trim_done {
+                if since.elapsed() >= Duration::from_secs(5) {
+                    if !matches!(
+                        &self.active_tab,
+                        ActiveTab::Vm(id) if self.current_subview(id) == VmSubView::Discover
+                    ) {
+                        self.release_candidate_textures();
+                    }
+                    trim_process_working_set();
+                    self.background_trim_done = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(5) - since.elapsed());
+                }
+            }
+        }
+
+        if !self.startup_trim_done {
+            let elapsed = self.started_at.elapsed();
+            if elapsed >= Duration::from_millis(2500) {
+                trim_process_working_set();
+                self.startup_trim_done = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(2500) - elapsed);
+            }
+        }
+
+        self.was_focused = focused;
+    }
+}
+
+impl eframe::App for VmraCompanionApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        CmdPalette::CANVAS.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.poll_tray_events(ctx) {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.store.minimize_to_tray && !self.allow_real_exit.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+                return;
+            } else if let Some(mut tray) = self.tray.take() {
+                tray.shutdown();
+            }
+        }
+        self.startup_frames_drawn = self.startup_frames_drawn.saturating_add(1);
+        if self.pending_initial_hide_frames > 0 {
+            self.pending_initial_hide_frames -= 1;
+            if self.pending_initial_hide_frames == 0 {
+                // eframe 首帧 post_rendering 已执行完毕，此时立刻隐藏窗口再摘除斗篷，做到真正 0 闪现静默驻留托盘
+                self.hide_to_tray(ctx);
+            } else {
+                ctx.request_repaint();
+            }
+        } else {
+            let was_cloaked = self.window_cloak.is_cloaked();
+            if self.window_cloak.tick_needs_repaint() {
+                ctx.request_repaint();
+            } else if was_cloaked {
+                // 斗篷刚解除，同步向 winit 确认可见与聚焦状态，避免首开窗口停在后台或未激活
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            if should_activate_deferred_tray(
+                self.startup_frames_drawn,
+                self.window_cloak.is_cloaked(),
+                self.store.minimize_to_tray,
+                self.tray.is_some(),
+            ) {
+                self.ensure_tray_active(ctx);
+            } else if self.startup_frames_drawn < 2
+                && !self.window_cloak.is_cloaked()
+                && self.store.minimize_to_tray
+                && self.tray.is_none()
+            {
+                ctx.request_repaint();
+            }
+        }
+        self.poll_worker(ctx);
+        self.sync_tray_snapshot_if_needed();
+        self.handle_focus_auto_refresh(ctx);
+        self.handle_shortcuts(ctx);
+
+        let screen_w = ctx.screen_rect().width();
+        let wide_for_inspector = screen_w >= WIDE_INSPECTOR_THRESHOLD;
+
+        // 1. 底部极简命令底栏 + 可展开历史日志抽屉
+        crate::ui::chrome::ui_bottom_bar_and_logs(self, ctx);
+
+        // 2. 左侧极窄 VM 图标导航轨（64px ⇄ 212px）
+        crate::ui::rail::ui_vm_rail(self, ctx);
+
+        // 3. 右侧上下文智能检视栏
+        let inspector_applicable = matches!(self.active_tab, ActiveTab::AllApps | ActiveTab::Vm(_));
+        if inspector_applicable && wide_for_inspector && self.show_inspector {
+            crate::ui::inspector::ui_inspector_panel(self, ctx);
+        }
+
+        // 4. 中央主命令舞台
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(CmdPalette::CANVAS))
+            .show(ctx, |ui| match self.active_tab.clone() {
+                ActiveTab::AllApps => {
+                    crate::ui::launcher::ui_all_apps_stage(self, ctx, ui, wide_for_inspector);
+                }
+                ActiveTab::Vm(vm_id) => {
+                    crate::ui::launcher::ui_single_vm_stage(
+                        self,
+                        ctx,
+                        ui,
+                        &vm_id,
+                        wide_for_inspector,
+                    );
+                }
+                ActiveTab::AddVm => {
+                    crate::ui::workspace::ui_add_vm_workspace(self, ctx, ui);
+                }
+                ActiveTab::Settings => {
+                    crate::ui::workspace::ui_global_settings_workspace(self, ctx, ui);
+                }
+            });
+
+        // 5. 窄屏右侧浮层检视抽屉
+        if inspector_applicable && !wide_for_inspector && self.narrow_inspector_open {
+            crate::ui::inspector::ui_inspector_drawer(self, ctx);
+        }
+
+        // 6. 模态弹窗
+        crate::ui::chrome::ui_confirm_modal(self, ctx);
+        crate::ui::chrome::ui_edit_app_modal(self, ctx);
+        crate::ui::chrome::ui_edit_vm_badge_modal(self, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_hms_and_power_state_mapping() {
+        assert_eq!(format_hms_parts(8, 0, 0), "08:00:00");
+        assert_eq!(format_hms_parts(0, 30, 5), "00:30:05");
+        assert_eq!(VmPowerAction::StartHeadless.next_run_state(), VmRunState::Running);
+        assert_eq!(VmPowerAction::StartGui.next_run_state(), VmRunState::Running);
+        assert_eq!(VmPowerAction::Restart.next_run_state(), VmRunState::Running);
+        assert_eq!(VmPowerAction::Suspend.next_run_state(), VmRunState::Suspended);
+        assert_eq!(VmPowerAction::ShutdownSoft.next_run_state(), VmRunState::Stopped);
+        assert_eq!(VmPowerAction::PowerOffHard.next_run_state(), VmRunState::Stopped);
+    }
+
+    #[test]
+    fn test_merge_scanned_vms_auto_import_and_update() {
+        let mut store = AppStore::default();
+        let scanned = vec![
+            ScannedVm {
+                name: "Win11".into(),
+                vmx_path: r"D:\VMs\W11\w11.vmx".into(),
+                os_label: "Win11".into(),
+                is_windows: true,
+                run_state: VmRunState::Running,
+                guest_ip: "192.168.1.5".into(),
+            },
+            ScannedVm {
+                name: "Ubuntu".into(),
+                vmx_path: r"D:\VMs\Ubu\u.vmx".into(),
+                os_label: "Ubuntu (非Windows)".into(),
+                is_windows: false,
+                run_state: VmRunState::Running,
+                guest_ip: "192.168.1.6".into(),
+            },
+        ];
+        let known = HashMap::new();
+        assert!(merge_scanned_vms_into_store(&mut store, &scanned, &known));
+        assert!(store.initial_discovery_done);
+        assert_eq!(store.vms.len(), 1);
+        assert_eq!(store.vms[0].last_ip, "192.168.1.5");
+
+        // 二次扫描仅更新变化字段，不重复导入
+        let mut known2 = HashMap::new();
+        known2.insert(
+            normalize_vmx_key(r"D:\VMs\W11\w11.vmx"),
+            (VmRunState::Running, Some("192.168.1.99".into())),
+        );
+        assert!(merge_scanned_vms_into_store(&mut store, &scanned, &known2));
+        assert_eq!(store.vms.len(), 1);
+        assert_eq!(store.vms[0].last_ip, "192.168.1.99");
+    }
+
+    #[test]
+    fn test_merge_synced_published_apps_preserves_local_meta() {
+        let existing = vec![PublishedApp {
+            alias: "code".into(),
+            name: "Code".into(),
+            path: r"C:\Code.exe".into(),
+            icon_png_b64: None,
+            pinned: true,
+            last_launched_ts: 123456,
+            cmdline: "--reuse-window".into(),
+        }];
+        let mut incoming = vec![PublishedApp {
+            alias: "code".into(),
+            name: "VS Code".into(),
+            path: r"C:\Code.exe".into(),
+            icon_png_b64: None,
+            pinned: false,
+            last_launched_ts: 0,
+            cmdline: String::new(),
+        }];
+        merge_synced_published_apps(&existing, &mut incoming);
+        assert!(incoming[0].pinned);
+        assert_eq!(incoming[0].last_launched_ts, 123456);
+        assert_eq!(incoming[0].cmdline, "--reuse-window");
+    }
+
+    #[test]
+    fn test_cleanup_selection_after_apps_deleted_and_job_tracker_gen() {
+        let mut g_sel = Some(("vm1".into(), "a1".into()));
+        let mut g_multi: HashSet<(String, String)> = [
+            ("vm1".into(), "a1".into()),
+            ("vm1".into(), "a2".into()),
+            ("vm2".into(), "a1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let mut ui_st = VmUiState {
+            selected_app_alias: Some("a1".into()),
+            selected_app_aliases: ["a1".into(), "a2".into()].into_iter().collect(),
+            ..Default::default()
+        };
+        let del: HashSet<String> = ["a1".into()].into_iter().collect();
+        cleanup_selection_after_apps_deleted("vm1", &del, &mut g_sel, &mut g_multi, &mut ui_st);
+        assert!(g_sel.is_none());
+        assert!(!g_multi.contains(&("vm1".into(), "a1".into())));
+        assert!(g_multi.contains(&("vm1".into(), "a2".into())));
+        assert!(g_multi.contains(&("vm2".into(), "a1".into())));
+        assert!(ui_st.selected_app_alias.is_none());
+        assert_eq!(ui_st.selected_app_aliases.len(), 1);
+
+        let mut jobs = JobTracker::default();
+        let g1 = jobs.next_boot_ip_gen("vm1");
+        let g2 = jobs.next_boot_ip_gen("vm1");
+        assert!(!jobs.is_current_boot_ip_gen("vm1", g1));
+        assert!(jobs.is_current_boot_ip_gen("vm1", g2));
+    }
+
+    #[test]
+    fn test_escape_layered_resolution() {
+        assert_eq!(
+            resolve_escape_action(true, true, false, &ActiveTab::AllApps, "q", true, None, None),
+            EscAction::CloseLogDrawer
+        );
+        assert_eq!(
+            resolve_escape_action(false, true, false, &ActiveTab::AllApps, "q", true, None, None),
+            EscAction::CloseNarrowInspector
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, true, &ActiveTab::AllApps, "q", true, None, None),
+            EscAction::BlockedByPopupOrRename
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, false, &ActiveTab::AllApps, "q", true, None, None),
+            EscAction::ClearGlobalSearch
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, false, &ActiveTab::AllApps, "", true, None, None),
+            EscAction::ExitGlobalMultiSelect
+        );
+        let vm_st = VmUiState {
+            candidate_filter: "wx".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_escape_action(
+                false,
+                false,
+                false,
+                &ActiveTab::Vm("v1".into()),
+                "",
+                false,
+                Some(VmSubView::Discover),
+                Some(&vm_st)
+            ),
+            EscAction::ClearDiscoverFilter("v1".into())
+        );
+        assert_eq!(
+            resolve_escape_action(false, false, false, &ActiveTab::Settings, "", false, None, None),
+            EscAction::ReturnAllApps
+        );
+    }
+
+    #[test]
+    fn test_deferred_tray_activation_guard() {
+        // 第 1 帧（即使无 DWM 斗篷）绝不抢在 eframe 首帧 ShowWindow 前拉起托盘
+        assert!(!should_activate_deferred_tray(1, false, true, false));
+        // 斗篷尚未解除时不拉起托盘
+        assert!(!should_activate_deferred_tray(2, true, true, false));
+        assert!(!should_activate_deferred_tray(3, true, true, false));
+        // 主窗口完成首帧显形且已解除斗篷后立即拉起托盘
+        assert!(should_activate_deferred_tray(2, false, true, false));
+        assert!(should_activate_deferred_tray(3, false, true, false));
+        // 已拉起或未开启托盘设置时不重复触发
+        assert!(!should_activate_deferred_tray(3, false, true, true));
+        assert!(!should_activate_deferred_tray(3, false, false, false));
+    }
+}
