@@ -10,7 +10,7 @@ Run Windows applications from VMware Workstation / Player VMs as standalone wind
 [![CI](https://img.shields.io/github/actions/workflow/status/xxblog/vmware-remoteapp/ci.yml?style=flat-square&label=CI)](https://github.com/xxblog/vmware-remoteapp/actions)
 [![License](https://img.shields.io/github/license/xxblog/vmware-remoteapp?style=flat-square&color=555)](LICENSE)
 
-[Download Latest](https://github.com/xxblog/vmware-remoteapp/releases/latest) · [Quick Start](#quick-start) · [FAQ](#faq) · [简体中文](README_ZH.md)
+[Download Latest](https://github.com/xxblog/vmware-remoteapp/releases/latest) · [Quick Start](#quick-start) · [Changelog](CHANGELOG.md) · [FAQ](#faq) · [简体中文](README_ZH.md)
 
 <br />
 
@@ -42,10 +42,10 @@ It is distributed as a single portable ~2.6 MB Rust executable and communicates 
 - **Seamless application windows** — Launch guest apps (legacy tools, ERP clients, Office, messengers) as standalone windows on your host taskbar, serving as a practical VMware Unity mode replacement on Windows hosts.
 - **Zero guest agent** — Single portable binary with no runtime dependencies. App discovery, RemoteApp registration, and icon extraction all run through `vmrun` and clean up after themselves.
 - **Auto-wake desktop shortcuts** — Pin guest apps to your Windows desktop with their original icons. Shortcuts use a stable local launcher path and dynamically wake stopped or suspended VMs headlessly in the background, resolving the latest DHCP IP automatically.
-- **Dark system tray** — Instant-open Win32 tray menu with native app icons for quick launch and VM power control. A subtle green play badge on the tray icon indicates when a managed VM is running, and active RDP sessions are cleanly disconnected before suspend or shutdown to prevent stale `0x204` dialogs.
-- **Per-VM idle auto-reclaim** — Optional per-VM idle timer (1–240 min, off by default) that suspends or shuts down idle VMs automatically once all RemoteApp windows, synced guest tray apps, and foreground VMware console tabs are closed. Includes a live countdown and one-click Snooze in the inspector.
+- **Dark system tray (0% idle CPU)** — Instant-open Win32 tray menu with native app icons for quick launch and VM power control. Closing to tray or minimizing puts the UI thread into 0% CPU deep sleep. A subtle green play badge indicates when a managed VM is running, and active RDP sessions are cleanly disconnected before suspend or shutdown to prevent stale `0x204` dialogs.
+- **Per-VM idle auto-suspend / shutdown** — Optional per-VM idle timer (1–240 min, off by default) that suspends or shuts down idle VMs automatically once all RemoteApp windows, synced guest tray apps, and foreground VMware console tabs are closed. Includes a live countdown and one-click Snooze in the sidebar.
 - **7-point health check & auto-fix** — Verifies guest edition, UAC elevation, RDP status, listening port, `TermService`, `TSAppAllowList`, and inbound firewall rules, with one-click remediation.
-- **Tunable RDP presets & live i18n** — Includes 4 built-in presets (Balanced, 4K Ultra Sharp, Office Peripherals, Win7 / Lightweight) and instant English / Simplified Chinese switching without restarting.
+- **Tunable RDP presets & live i18n** — Includes 4 built-in presets (Standard, HiDPI (2K/4K), Shared Drives & Devices, Lightweight (Win7)) and instant English / Simplified Chinese switching without restarting.
 
 ## Comparison
 
@@ -79,7 +79,7 @@ It is distributed as a single portable ~2.6 MB Rust executable and communicates 
 
 1. **Download** — Get the latest standalone `vmware-remoteapp.exe` from [Releases](https://github.com/xxblog/vmware-remoteapp/releases/latest) and run it directly. Local VMware VMs are detected automatically.
 2. **Configure & Auto-Fix** — Select a VM in the left sidebar, save its Windows Administrator credentials under **Settings**, then open **Health** and run **One-Click Auto-Fix**.
-3. **Publish & Launch** — Open **Discover** to scan installed software (or enter any `.exe` path manually), add the apps you need, and launch them from **All Apps**, the system tray, or desktop shortcuts.
+3. **Add & Launch** — Open **Discover** to scan installed software (or enter any `.exe` path manually), add the apps you need, and launch them from **All Apps**, the system tray, or desktop shortcuts.
 
 ## Security & Uninstall
 
@@ -103,7 +103,7 @@ Desktop shortcuts target a stable launcher mirror (`%APPDATA%\VMware-RemoteApp-S
 Release binaries are not signed with a commercial EV certificate. Click **More info → Run anyway**, verify the [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) build, or compile locally with `.\build.ps1`.
 
 **Apps look blurry or small on a 4K display.**  
-Assign the built-in **4K Ultra Sharp** preset to the VM in Settings, or enable DPI scaling in a custom preset.
+Assign the built-in **HiDPI (2K/4K)** preset to the VM in Settings, or enable DPI scaling in a custom preset.
 
 **Where can I check error details if a connection fails?**  
 Run **Health → One-Click Auto-Fix** first, then click **Logs** in the bottom-right corner of the window to inspect or copy diagnostic output.
@@ -117,7 +117,7 @@ Run **Health → One-Click Auto-Fix** first, then click **Logs** in the bottom-r
 | --- | --- |
 | `Ctrl+F` | Focus the search bar |
 | `Ctrl+B` | Toggle the left VM rail |
-| `Ctrl+I` | Toggle the right Inspector panel |
+| `Ctrl+I` | Toggle the right sidebar |
 | `Tab` | Cycle sub-views inside a VM workspace |
 | `F5` | Refresh the active view (Apps / Discover / Health) |
 | `Ctrl+Shift+R` | Rescan local VMware VMs and live states |

@@ -245,7 +245,7 @@ fn ui_preset_card_header(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
-            egui::RichText::new(tr("RDP 体验预设", "RDP Connection Presets"))
+            egui::RichText::new(tr("RDP 连接预设", "RDP Connection Presets"))
                 .size(14.0)
                 .strong()
                 .color(CmdPalette::TEXT_1),
@@ -306,7 +306,7 @@ fn ui_preset_card_header(
                 .presets
                 .get(preset_ui.selected_idx)
                 .map(preset_display_name)
-                .unwrap_or(tr("均衡日常", "Balanced"));
+                .unwrap_or(tr("默认", "Standard"));
             let cur_dot = draft
                 .presets
                 .get(preset_ui.selected_idx)
@@ -435,7 +435,7 @@ fn ui_preset_card_header(
             draft.presets.len() + 1
         );
         base.name = new_name.clone();
-        base.summary = tr("自定义连接体验预设", "Custom RDP connection profile").into();
+        base.summary = tr("自定义 RDP 连接预设", "Custom RDP connection preset").into();
         draft.presets.push(base);
         preset_ui.selected_idx = draft.presets.len() - 1;
         preset_ui.rename_backup = Some(new_name);
@@ -1024,7 +1024,7 @@ fn render_tab_display(
             &mut p.font_smoothing,
         ),
         (
-            tr("透明合成", "Composition"),
+            tr("窗口透明与阴影", "Window Effects"),
             tr(
                 "启用 Windows DWM 桌面合成与窗口阴影效果",
                 "Enable Windows DWM desktop composition and shadows",
@@ -1032,7 +1032,7 @@ fn render_tab_display(
             &mut p.desktop_composition,
         ),
         (
-            tr("拖动显内容", "Window Drag"),
+            tr("拖动时显示内容", "Show Window Drag"),
             tr(
                 "拖动窗口时实时显示内容；关闭可减轻低配虚拟机负担",
                 "Show window contents while dragging",

@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [1.0.3] - 2026-12-26
+
+### Changed
+- Rename built-in RDP presets (`Standard`, `HiDPI (2K/4K)`, `Shared Drives & Devices`, `Lightweight (Win7)`) with legacy config migration
+- Simplify tray menu labels, clarify the `vmrun.exe` path setting, and unify UI terminology
+
+### Fixed
+- Fix main UI thread CPU spin when hidden to tray or minimized
+- Consume background task completion events while hidden to tray
+- Localize sidebar health check tooltips in English mode
+
+## [1.0.2] - 2026-12-25
+
+### Added
+- Per-VM idle auto-suspend / shutdown timer with RDP session and VMware console guards
+- Running-state tray badge, per-app tray menu icons, and background `vmware-vmx.exe` state watcher
+
+### Fixed
+- Disconnect active `mstsc.exe` sessions before VM suspend or shutdown
+
+## [1.0.1] - 2026-12-25
+
+### Added
+- Dual desktop launch menu (`VMware` / `RDP`)
+- Stable launcher mirror under `%APPDATA%\VMware-RemoteApp-Studio\bin` with automatic shortcut migration
+- Live English / Simplified Chinese localization for built-in Windows tools and health checks
+
+### Changed
+- Reorganize Settings layout, add About section, and limit tray quick-launch to pinned apps
+
+## [1.0.0] - 2026-12-25
+
+### Added
+- Single-file Windows RemoteApp studio and launcher for VMware Workstation / Player
+- Local VM discovery, guest app scanning, and auto-wake desktop shortcuts
+- 7-point RemoteApp health check and one-click auto-fix
+- Built-in RDP presets, DPAPI credential storage, and optional `.rdp` self-signing
+- Dark Win32 system tray, Windows startup integration, and English / Simplified Chinese UI
+
+[1.0.3]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/xxblog/vmware-remoteapp/releases/tag/v1.0.0

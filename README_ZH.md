@@ -10,7 +10,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/xxblog/vmware-remoteapp/ci.yml?style=flat-square&label=构建)](https://github.com/xxblog/vmware-remoteapp/actions)
 [![License](https://img.shields.io/github/license/xxblog/vmware-remoteapp?style=flat-square&color=555&label=协议)](LICENSE)
 
-[下载最新版本](https://github.com/xxblog/vmware-remoteapp/releases/latest) · [快速上手](#快速上手) · [常见问题](#常见问题) · [English](README.md)
+[下载最新版本](https://github.com/xxblog/vmware-remoteapp/releases/latest) · [快速上手](#快速上手) · [更新日志](CHANGELOG.md) · [常见问题](#常见问题) · [English](README.md)
 
 <br />
 
@@ -40,10 +40,10 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
 - **独立无缝窗口** — 在 Windows 宿主机上恢复类似 VMware Unity 融合模式的体验，虚拟机里的应用直接出现在本机任务栏并自由跨屏拖动。
 - **零虚拟机端插件** — 单文件绿色版，无需在虚拟机内拷贝程序或常驻服务，软件扫描、白名单配置与图标提取均自动完成并清理临时文件。
 - **自动唤醒桌面快捷方式** — 一键将虚拟机应用连同原图标发送到宿主机桌面。快捷方式通过固定启动副本调度，虚拟机处于关机或挂起状态时会自动后台静默开机并获取最新局域网地址。
-- **深色系统托盘** — 0 延迟秒弹的右键托盘菜单，支持展示软件专属图标、快速启动收藏应用与控制虚拟机电源。库内虚拟机运行时，托盘右下角自动显示绿色播放角标；挂起或关机前会自动静默断开对应远程连接，避免弹出断连报错窗。
-- **单机空闲自动回收** — 支持按虚拟机单独开启空闲回收（1–240 分钟，默认关闭），到期自动挂起或关机释放内存。自动保护活跃远程窗口、同步到宿主机右下角的托盘软件（如挂机中的微信/QQ）以及 VMware 前台控制台，检视栏实时显示倒计时并支持延后。
+- **深色系统托盘（后台 0% CPU 休眠）** — 0 延迟秒弹的右键托盘菜单，支持展示软件专属图标、快速启动收藏应用与控制虚拟机电源；关闭窗口收进托盘或最小化后自动进入 0% CPU 深度休眠。库内虚拟机运行时，托盘右下角自动显示绿色播放角标；挂起或关机前会自动静默断开对应远程连接，避免弹出断连报错窗。
+- **单机空闲自动挂起 / 关机** — 支持按虚拟机单独开启空闲自动挂起或关机（1–240 分钟，默认关闭），释放闲置内存。自动保护活跃远程窗口、同步到宿主机右下角的托盘软件（如挂机中的微信/QQ）以及 VMware 前台控制台，右侧栏实时显示倒计时并支持延后。
 - **7 项环境体检与一键修复** — 自动检测系统版本、管理员权限、远程桌面开关、监听端口、系统服务与防火墙规则，并提供一键修复。
-- **RDP 体验预设与双语界面** — 内置「均衡日常」「4K 极清」「办公外设协作」「Win7 / 极速轻量」4 套预设，支持设置页实时切换简体中文 / English，无需重启。
+- **RDP 连接预设与双语界面** — 内置「默认」「高分屏（2K/4K）」「共享磁盘与外设」「轻量（兼容 Win7）」4 套预设，支持设置页实时切换简体中文 / English，无需重启。
 
 ## 方案对比
 
@@ -63,12 +63,12 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
     <td width="50%" align="center">
       <img src="docs/assets/preview-vm-grid-zh.png" alt="单机工作台" />
       <br />
-      <sub>单机工作台：应用启动台、添加应用、环境检测与连接设置</sub>
+      <sub>单机工作台：应用列表、添加应用、环境检测与连接设置</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/preview-settings-zh.png" alt="全局设置与预设" />
       <br />
-      <sub>全局设置：语言切换、系统托盘、开机自启与 RDP 体验预设</sub>
+      <sub>全局设置：语言切换、系统托盘、开机自启与 RDP 连接预设</sub>
     </td>
   </tr>
 </table>
@@ -110,7 +110,7 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
 个人开源软件未购买商业代码签名证书，Windows 首次运行新编译的可执行文件会给出常规提示。点击弹窗中的 **更多信息 → 仍要运行** 即可，或通过 [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) 核对构建记录、使用 `.\build.ps1` 本地自行编译。
 
 **4K 高分屏下应用画面模糊或偏小怎么调整？**  
-在虚拟机「设置」中将体验预设切换为内置的 **4K 极清**，或在自定义预设里开启 DPI 缩放即可。
+在虚拟机「设置」中将连接预设切换为内置的 **高分屏（2K/4K）**，或在自定义预设里开启 DPI 缩放即可。
 
 **遇到无法连接或报错时如何排查？**  
 先对该虚拟机运行「环境检测 → 一键修复」；如仍有异常，点击主窗口右下角 **日志** 按钮即可查看或一键复制完整日志用于反馈。
@@ -124,7 +124,7 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
 | --- | --- |
 | `Ctrl+F` | 聚焦搜索框 |
 | `Ctrl+B` | 展开 / 折叠左侧导航轨 |
-| `Ctrl+I` | 显示 / 隐藏右侧检视栏 |
+| `Ctrl+I` | 显示 / 隐藏右侧栏 |
 | `Tab` | 切换单机工作台子视图 |
 | `F5` | 刷新当前视图（应用 / 添加 / 检测） |
 | `Ctrl+Shift+R` | 全局重新扫描本机虚拟机与运行状态 |

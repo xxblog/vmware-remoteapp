@@ -453,15 +453,15 @@ pub fn ui_confirm_modal(app: &mut VmraCompanionApp, ctx: &egui::Context) {
             tr("确认移除", "Remove"),
         ),
         ConfirmAction::DeleteApps { summary, .. } => (
-            tr("确认移除 RemoteApp", "Remove RemoteApp"),
+            tr("确认移除应用", "Remove App"),
             if i18n::is_en() {
                 format!(
-                    "Remove published RemoteApp entry ({}) from the guest registry and local cache?",
+                    "Remove RemoteApp ({}) from the guest registry and local cache?",
                     summary
                 )
             } else {
                 format!(
-                    "确定要从虚拟机注册表及本地缓存中移除 {} 的 RemoteApp 发布项吗？",
+                    "确定要从虚拟机注册表及本地缓存中移除 {} 吗？",
                     summary
                 )
             },

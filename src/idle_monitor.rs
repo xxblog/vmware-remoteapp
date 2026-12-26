@@ -210,6 +210,8 @@ pub struct IdleMonitorHandle {
 impl IdleMonitorHandle {
     pub fn start(
         ctx: egui::Context,
+        main_window_visible: Arc<AtomicBool>,
+        main_hwnd: Option<isize>,
         power_state_epoch: Arc<AtomicU64>,
         on_event: impl Fn(IdleMonitorEvent) + Send + 'static,
     ) -> Self {
@@ -228,6 +230,8 @@ impl IdleMonitorHandle {
             .spawn(move || {
                 run_idle_monitor_loop(
                     ctx,
+                    main_window_visible,
+                    main_hwnd,
                     input_t,
                     countdowns_t,
                     tray_t,
@@ -288,8 +292,11 @@ impl Drop for IdleMonitorHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_idle_monitor_loop(
     ctx: egui::Context,
+    main_window_visible: Arc<AtomicBool>,
+    main_hwnd: Option<isize>,
     input: Arc<Mutex<SharedMonitorInput>>,
     countdowns_out: Arc<Mutex<HashMap<String, IdleCountdownStatus>>>,
     tray_snapshot: Arc<Mutex<Option<SharedTraySnapshot>>>,
@@ -297,6 +304,12 @@ fn run_idle_monitor_loop(
     stop_flag: Arc<AtomicBool>,
     on_event: impl Fn(IdleMonitorEvent) + Send + 'static,
 ) {
+    let notify_ui_visual = || {
+        win_api::request_repaint_if_visible(&ctx, &main_window_visible, main_hwnd);
+    };
+    let notify_ui_event = || {
+        win_api::wake_ui_for_state_event(&ctx, &main_window_visible, main_hwnd);
+    };
     let mut tracker = IdleTracker::default();
     let mut tick_count: u64 = 0;
 
@@ -318,7 +331,7 @@ fn run_idle_monitor_loop(
             if let Ok(mut out) = countdowns_out.lock() {
                 if !out.is_empty() {
                     out.clear();
-                    ctx.request_repaint();
+                    notify_ui_visual();
                 }
             }
             continue;
@@ -345,7 +358,7 @@ fn run_idle_monitor_loop(
             if let Ok(mut out) = countdowns_out.lock() {
                 if !out.is_empty() {
                     out.clear();
-                    ctx.request_repaint();
+                    notify_ui_visual();
                 }
             }
             continue;
@@ -386,7 +399,7 @@ fn run_idle_monitor_loop(
                             state: VmRunState::Running,
                             live_ip,
                         });
-                        ctx.request_repaint();
+                        notify_ui_event();
                     } else if !is_running_now && vm.run_state == VmRunState::Running {
                         let offline_st = vmware_bridge::detect_offline_vm_state(&vm.vmx_path);
                         vm.run_state = offline_st;
@@ -404,7 +417,7 @@ fn run_idle_monitor_loop(
                             state: offline_st,
                             live_ip: None,
                         });
-                        ctx.request_repaint();
+                        notify_ui_event();
                     } else if is_running_now
                         && (parse_vm_ipv4(&vm.last_ip).is_none()
                             || tracker.idle_since.contains_key(&vm.vm_id))
@@ -433,7 +446,7 @@ fn run_idle_monitor_loop(
                                     state: VmRunState::Running,
                                     live_ip: Some(live_ip),
                                 });
-                                ctx.request_repaint();
+                                notify_ui_event();
                             }
                         }
                     }
@@ -461,7 +474,7 @@ fn run_idle_monitor_loop(
             if let Ok(mut out) = countdowns_out.lock() {
                 if !out.is_empty() {
                     out.clear();
-                    ctx.request_repaint();
+                    notify_ui_visual();
                 }
             }
             continue;
@@ -485,7 +498,7 @@ fn run_idle_monitor_loop(
             false
         };
         if changed {
-            ctx.request_repaint();
+            notify_ui_visual();
         }
 
         for mut vm in due_vms {
@@ -514,7 +527,7 @@ fn run_idle_monitor_loop(
                         state: offline_st,
                         live_ip: None,
                     });
-                    ctx.request_repaint();
+                    notify_ui_event();
                     continue;
                 }
                 None => continue,
@@ -607,7 +620,7 @@ fn run_idle_monitor_loop(
                 idle_mins: vm.timeout_mins,
                 res,
             }));
-            ctx.request_repaint();
+            notify_ui_event();
         }
     }
 }

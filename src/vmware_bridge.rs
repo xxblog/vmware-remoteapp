@@ -568,7 +568,7 @@ $prodFull="$prod (Build $buildNum)"
 $isHome=($prod -match 'Home|家庭')
 [void]$items.Add(@{{key='os';title='Windows 版本兼容性';level=$(if($isHome){{'warn'}}else{{'ok'}});detail=$(if($isHome){{"$prodFull：家庭版默认不支持 RDP 服务端，需升级专业版/企业版"}}else{{"$prodFull（支持 RemoteApp）"}})}})
 $isAdmin=Test-VmraAdmin
-[void]$items.Add(@{{key='uac';title='管理员提权直通权限 (UAC)';level=$(if($isAdmin){{'ok'}}else{{'fail'}});detail=$(if($isAdmin){{'当前直通会话已获得管理员提权令牌，可修改注册表与防火墙'}}else{{'当前账号受 UAC 令牌过滤限制，无法一键修复或发布。请改用内置 Administrator，或在虚拟机管理员终端开启 LocalAccountTokenFilterPolicy=1'}})}})
+[void]$items.Add(@{{key='uac';title='管理员提权权限 (UAC)';level=$(if($isAdmin){{'ok'}}else{{'fail'}});detail=$(if($isAdmin){{'当前会话已获得管理员提权令牌，可修改注册表与防火墙'}}else{{'当前账号受 UAC 令牌过滤限制，无法一键修复或添加应用。请改用内置 Administrator，或在虚拟机管理员终端开启 LocalAccountTokenFilterPolicy=1'}})}})
 $ts=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
 $rdpOn=($ts.fDenyTSConnections -eq 0)
 [void]$items.Add(@{{key='rdp';title='远程桌面 (RDP) 开关';level=$(if($rdpOn){{'ok'}}else{{'fail'}});detail=$(if($rdpOn){{'已启用远程桌面 (fDenyTSConnections = 0)'}}else{{'未启用远程桌面 (fDenyTSConnections != 0)'}})}})

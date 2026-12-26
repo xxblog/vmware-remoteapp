@@ -632,6 +632,8 @@ where
 {
     if store.presets.is_empty() {
         store.presets = crate::model::builtin_presets();
+    } else {
+        crate::model::migrate_legacy_builtin_preset_labels(&mut store.presets);
     }
 
     let mut warnings: Vec<String> = Vec::new();
@@ -857,6 +859,24 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(store.vms[0].password.is_empty());
         assert_eq!(store.presets.len(), 4);
+
+        // 验证老版本 store.json 中的全部 4 套旧内置预设名称与简介经加载迁移后，与新版出厂预设完全一致（不误触发“恢复默认”）
+        let mut legacy_store = AppStore::default();
+        legacy_store.presets[0].name = "均衡日常".into();
+        legacy_store.presets[0].summary =
+            "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度".into();
+        legacy_store.presets[1].name = "4K 极清".into();
+        legacy_store.presets[1].summary =
+            "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘".into();
+        legacy_store.presets[2].name = "办公外设协作".into();
+        legacy_store.presets[2].summary =
+            "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）".into();
+        legacy_store.presets[3].name = "Win7 / 极速轻量".into();
+        legacy_store.presets[3].summary =
+            "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源".into();
+        let w2 = hydrate_loaded_store_with(&mut legacy_store, |_, _| Ok(String::new()));
+        assert!(w2.is_empty());
+        assert_eq!(legacy_store.presets, crate::model::builtin_presets());
     }
 
     #[test]

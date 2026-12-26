@@ -678,8 +678,8 @@ fn ui_tray_autostart_card(
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "实时切换主界面、托盘菜单与桌面快捷方式唤醒器语言，无需重启",
-                    "Instantly switches UI, tray menu, and shortcut launcher language without restarting",
+                    "实时切换主界面、托盘菜单与桌面快捷方式启动界面语言，无需重启",
+                    "Instantly switches UI, tray menu, and desktop shortcut launcher language without restarting",
                 ))
                 .size(11.5)
                 .color(CmdPalette::TEXT_3),
@@ -689,20 +689,20 @@ fn ui_tray_autostart_card(
             draw_hairline_divider(ui, card_inner_w);
             ui.add_space(10.0);
 
-            // 1) 最小化到系统托盘与托盘速启
+            // 1) 最小化到系统托盘
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(tr(
-                        "最小化到系统托盘与速启",
-                        "Minimize to System Tray & Quick Launch",
+                        "最小化到系统托盘",
+                        "Minimize to System Tray",
                     ))
                     .size(14.0)
                     .strong()
                     .color(CmdPalette::TEXT_1),
                 )
                 .on_hover_text(tr(
-                    "开启后在 Windows 任务栏右下角常驻托盘图标：左键快速唤出主窗口，右键直接速启收藏应用、打开完整桌面或控制虚拟机电源；点击主窗口关闭（×）时收进托盘后台运行。",
-                    "Keep a tray icon in the Windows notification area: left-click to restore, right-click to quick-launch pinned apps or control VM power; closing the window hides it to tray.",
+                    "开启后在 Windows 任务栏右下角常驻托盘图标：左键快速唤出主窗口，右键直接启动收藏应用、打开完整桌面或控制虚拟机电源；点击主窗口关闭（×）时收进托盘后台运行。",
+                    "Keep a tray icon in the Windows notification area: left-click to restore, right-click to launch pinned apps or control VM power; closing the window hides it to tray.",
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut sw = tray_on;
@@ -714,8 +714,8 @@ fn ui_tray_autostart_card(
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "常驻系统托盘支持右键速启收藏应用与控制虚拟机，关闭窗口时收进托盘后台运行",
-                    "Right-click the tray icon to quick-launch apps and manage VMs; closing hides to tray",
+                    "常驻系统托盘，右键可快速启动收藏应用与控制虚拟机，关闭窗口时收进托盘后台运行",
+                    "Right-click the tray icon to launch pinned apps and manage VMs; closing hides to tray",
                 ))
                 .size(11.5)
                 .color(CmdPalette::TEXT_3),
@@ -824,7 +824,10 @@ fn ui_rdp_signing_card(
         |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(tr("自动签名免弹窗", "Auto-Sign RDP (Skip Publisher Warning)"))
+                    egui::RichText::new(tr(
+                        "隐藏连接安全警告（自动签名）",
+                        "Hide RDP Security Warning (Auto-Sign)",
+                    ))
                         .size(14.0)
                         .strong()
                         .color(CmdPalette::TEXT_1),
@@ -961,10 +964,13 @@ fn ui_vmrun_path_card(
         |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(tr("VMware 工具 (vmrun.exe)", "VMware CLI (vmrun.exe)"))
-                        .size(14.0)
-                        .strong()
-                        .color(CmdPalette::TEXT_1),
+                    egui::RichText::new(tr(
+                        "VMware 安装路径 (vmrun.exe)",
+                        "VMware Install Path (vmrun.exe)",
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(CmdPalette::TEXT_1),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -990,7 +996,16 @@ fn ui_vmrun_path_card(
                     }
                 });
             });
-            ui.add_space(5.0);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr(
+                    "用于控制虚拟机开关机、挂起及扫描内部软件；通常会自动识别，仅在 VMware 装在非默认位置时需手动指定",
+                    "Used to start/suspend VMs and scan guest apps; auto-detected by default—only change if VMware is in a custom location",
+                ))
+                .size(11.5)
+                .color(CmdPalette::TEXT_3),
+            );
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dr, _) =
@@ -1005,7 +1020,14 @@ fn ui_vmrun_path_card(
                     },
                 );
                 let status = match app.cached_vmrun_detect {
-                    Some((ref p, drv)) => format!("{} ({})", p, drv),
+                    Some((ref p, drv)) => {
+                        let drv_label = match drv {
+                            "ws" => "VMware Workstation",
+                            "player" => "VMware Player",
+                            other => other,
+                        };
+                        format!("{} · {}", drv_label, p)
+                    }
                     None => tr(
                         "未自动检测到 vmrun.exe，请手动指定路径",
                         "vmrun.exe not found automatically; please specify its path",
@@ -1100,8 +1122,8 @@ fn ui_about_card(
                     });
                     ui.label(
                         egui::RichText::new(tr(
-                            "MIT 开源协议 · 单文件零代理 VMware RemoteApp 工具",
-                            "MIT License · Zero-agent VMware RemoteApp studio",
+                            "MIT 开源协议 · 虚拟机内免安装任何软件",
+                            "MIT License · No guest agent required inside VMs",
                         ))
                         .size(11.5)
                         .color(CmdPalette::TEXT_3),

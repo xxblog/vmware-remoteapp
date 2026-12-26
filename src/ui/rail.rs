@@ -164,9 +164,9 @@ fn ui_rail_header(
     )
     .on_hover_ui(|ui| {
         ui.label(if i18n::is_en() {
-            format!("All Apps ({} published)", total_apps)
+            format!("All Apps ({} added)", total_apps)
         } else {
-            format!("全部应用命令中心（共 {} 个已发布应用）", total_apps)
+            format!("全部应用（共 {} 个）", total_apps)
         });
     })
     .clicked()
@@ -235,7 +235,7 @@ fn format_vm_rail_tooltip(
         )
     } else {
         format!(
-            "{}\n系统：{} · 状态：{}\nIP：{} · 已发布应用：{} 个{}\n路径：{}",
+            "{}\n系统：{} · 状态：{}\nIP：{} · 已添加应用：{} 个{}\n路径：{}",
             name,
             os,
             state.label(),

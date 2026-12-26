@@ -122,7 +122,10 @@ pub fn ui_vm_settings(
                 cmd_checkbox_with_label(
                     ui,
                     &mut draft.headless_wake,
-                    tr("后台无窗口唤醒虚拟机", "Wake VM headless in background"),
+                    tr(
+                        "关机时后台静默启动虚拟机",
+                        "Start powered-off VM silently in background",
+                    ),
                 );
 
                 ui.add_space(6.0);
@@ -130,8 +133,8 @@ pub fn ui_vm_settings(
                     ui,
                     &mut draft.idle_auto_power,
                     tr(
-                        "空闲自动回收（无活动连接后休眠）",
-                        "Auto-reclaim VM when idle",
+                        "空闲自动挂起 / 关机",
+                        "Auto-suspend or shut down when idle",
                     ),
                 );
                 if draft.idle_auto_power {
@@ -179,8 +182,8 @@ pub fn ui_vm_settings(
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(tr(
-                                "无 RDP 连接且未在 VMware 控制台前台查看时计时生效（需保持主程序运行或开启系统托盘）",
-                                "Counts down when no RDP session or foreground VMware console tab is active (requires app or tray running)",
+                                "关闭所有远程应用且未打开 VMware 窗口时开始计时（需保持软件在托盘运行）",
+                                "Starts counting after all remote apps close and no VMware window is open (requires app running in tray)",
                             ))
                             .size(11.0)
                             .color(CmdPalette::TEXT_3),
@@ -429,8 +432,8 @@ fn ui_vm_settings_form_grid(
                 } else {
                     ui.label(
                         egui::RichText::new(tr(
-                            "必填，用于直通与自动登录",
-                            "Required for VMware Tools bridge & auto-login",
+                            "必填，用于扫描软件与自动登录",
+                            "Required to scan apps & auto-login",
                         ))
                         .size(11.5)
                         .color(CmdPalette::AMBER),
@@ -444,7 +447,7 @@ fn ui_vm_settings_form_grid(
             ui.end_row();
 
             ui.label(
-                egui::RichText::new(tr("RDP 端口 / 唤醒超时", "RDP Port / Wake Timeout"))
+                egui::RichText::new(tr("RDP 端口 / 开机等待超时", "RDP Port / Boot Timeout"))
                     .color(CmdPalette::TEXT_2),
             );
             ui.horizontal(|ui| {
@@ -467,7 +470,7 @@ fn ui_vm_settings_form_grid(
             ui.end_row();
 
             ui.label(
-                egui::RichText::new(tr("体验预设", "RDP Preset")).color(CmdPalette::TEXT_2),
+                egui::RichText::new(tr("连接预设", "RDP Preset")).color(CmdPalette::TEXT_2),
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -478,7 +481,7 @@ fn ui_vm_settings_form_grid(
                 let cur_name = presets
                     .get(cur_idx)
                     .map(preset_display_name)
-                    .unwrap_or(tr("均衡日常", "Balanced"));
+                    .unwrap_or(tr("默认", "Standard"));
                 let cur_dot = presets
                     .get(cur_idx)
                     .and_then(|p| p.has_elevated_permissions().then_some(CmdPalette::AMBER));

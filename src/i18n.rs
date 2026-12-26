@@ -86,63 +86,94 @@ pub fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-/// 返回内置预设在当前语言下的展示名称（若用户重命名过则尊重自定义名称）
+/// 返回内置预设在当前语言下的展示名称（若用户重命名过则尊重自定义名称，同时兼容老版本内置名称）
 pub fn preset_display_name(preset: &RdpPreset) -> &str {
     match preset.id.as_str() {
-        "balanced" if preset.name == "均衡日常" || preset.name == "Balanced" => {
-            tr("均衡日常", "Balanced")
+        "balanced"
+            if matches!(
+                preset.name.as_str(),
+                "默认" | "Standard" | "均衡日常" | "Balanced"
+            ) =>
+        {
+            tr("默认", "Standard")
         }
-        "hidpi" if preset.name == "4K 极清" || preset.name == "4K Ultra Sharp" => {
-            tr("4K 极清", "4K Ultra Sharp")
+        "hidpi"
+            if matches!(
+                preset.name.as_str(),
+                "高分屏（2K/4K）" | "HiDPI (2K/4K)" | "4K 极清" | "4K Ultra Sharp"
+            ) =>
+        {
+            tr("高分屏（2K/4K）", "HiDPI (2K/4K)")
         }
-        "full_io" if preset.name == "办公外设协作" || preset.name == "Office Peripherals" => {
-            tr("办公外设协作", "Office Peripherals")
+        "full_io"
+            if matches!(
+                preset.name.as_str(),
+                "共享磁盘与外设" | "Shared Drives & Devices" | "办公外设协作" | "Office Peripherals"
+            ) =>
+        {
+            tr("共享磁盘与外设", "Shared Drives & Devices")
         }
         "win7_fast"
-            if preset.name == "Win7 / 极速轻量" || preset.name == "Win7 / Lightweight" =>
+            if matches!(
+                preset.name.as_str(),
+                "轻量（兼容 Win7）" | "Lightweight (Win7)" | "Win7 / 极速轻量" | "Win7 / Lightweight"
+            ) =>
         {
-            tr("Win7 / 极速轻量", "Win7 / Lightweight")
+            tr("轻量（兼容 Win7）", "Lightweight (Win7)")
         }
         _ => &preset.name,
     }
 }
 
-/// 返回内置预设在当前语言下的展示说明（若用户修改过说明则尊重自定义说明）
+/// 返回内置预设在当前语言下的展示说明（若用户修改过说明则尊重自定义说明，同时兼容老版本内置简介）
 pub fn preset_display_summary(preset: &RdpPreset) -> &str {
     match preset.id.as_str() {
         "balanced"
-            if preset.summary == "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度" =>
+            if matches!(
+                preset.summary.as_str(),
+                "默认推荐：不共享本地磁盘，兼顾清晰度与流畅度"
+                    | "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度"
+            ) =>
         {
             tr(
-                "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度",
-                "Recommended daily profile: local drives off by default, balancing clarity and smoothness",
+                "默认推荐：不共享本地磁盘，兼顾清晰度与流畅度",
+                "Recommended default: local drives off, balancing clarity and smoothness",
             )
         }
         "hidpi"
-            if preset.summary
-                == "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘" =>
+            if matches!(
+                preset.summary.as_str(),
+                "适合 2K/4K 屏幕：32 位色不压缩、字体平滑与视频加速，不共享本地磁盘"
+                    | "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘"
+            ) =>
         {
             tr(
-                "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘",
-                "Uncompressed 32-bit color, font smoothing & video acceleration; local drives off by default",
+                "适合 2K/4K 屏幕：32 位色不压缩、字体平滑与视频加速，不共享本地磁盘",
+                "For 2K/4K displays: uncompressed 32-bit color, font smoothing & video acceleration; local drives off",
             )
         }
         "full_io"
-            if preset.summary
-                == "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）" =>
+            if matches!(
+                preset.summary.as_str(),
+                "共享本机磁盘、打印机与麦克风，适合信任的办公虚拟机（可改仅共享指定盘符）"
+                    | "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）"
+            ) =>
         {
             tr(
-                "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）",
-                "Trusted office setup: redirects local drives, printers & mic (can restrict to specific letters)",
+                "共享本机磁盘、打印机与麦克风，适合信任的办公虚拟机（可改仅共享指定盘符）",
+                "Shares local drives, printers & mic for trusted work VMs (can limit to specific drive letters)",
             )
         }
         "win7_fast"
-            if preset.summary
-                == "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源" =>
+            if matches!(
+                preset.summary.as_str(),
+                "关闭外设共享，使用 16 位色、数据压缩与 Win7 兼容模式，更省内存与 CPU"
+                    | "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源"
+            ) =>
         {
             tr(
-                "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源",
-                "No device redirection, strong compression, 16-bit color & Win7 compat bypass for minimal overhead",
+                "关闭外设共享，使用 16 位色、数据压缩与 Win7 兼容模式，更省内存与 CPU",
+                "No device sharing, 16-bit color, compression & Win7 compat mode for lower memory and CPU usage",
             )
         }
         _ => &preset.summary,
@@ -248,7 +279,7 @@ pub fn localize_health_item_for<'a>(
             Cow::Borrowed(if ok {
                 "Elevated administrator token active; registry and firewall changes are allowed"
             } else {
-                "Restricted by UAC token filtering; cannot auto-fix or publish apps. Use the built-in Administrator account or enable LocalAccountTokenFilterPolicy=1 in the VM."
+                "Restricted by UAC token filtering; cannot auto-fix or add apps. Use the built-in Administrator account or enable LocalAccountTokenFilterPolicy=1 in the VM."
             }),
         ),
         "rdp" => (

@@ -6,6 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use winreg::enums::*;
@@ -22,6 +23,7 @@ pub(crate) mod ffi {
     use std::ffi::c_void;
 
     pub(crate) const WM_DESTROY: u32 = 0x0002;
+    pub(crate) const WM_PAINT: u32 = 0x000F;
     pub(crate) const WM_CANCELMODE: u32 = 0x001F;
     pub(crate) const WM_TIMER: u32 = 0x0113;
     pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
@@ -30,6 +32,7 @@ pub(crate) mod ffi {
     pub(crate) const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
     pub(crate) const WM_TRAY_FORCE_EXIT: u32 = WM_APP + 4;
     pub(crate) const WM_TRAY_REFRESH_ICON: u32 = WM_APP + 5;
+    pub(crate) const WM_TRAY_SETTLE_HIDDEN: u32 = WM_APP + 6;
 
     pub(crate) const WS_POPUP: u32 = 0x8000_0000;
     pub(crate) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -214,6 +217,7 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const SW_HIDE: i32 = 0;
 const SW_RESTORE: i32 = 9;
 const WM_CLOSE: u32 = 0x0010;
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const OPEN_EXISTING: u32 = 3;
@@ -483,6 +487,23 @@ extern "system" {
         dw_number_of_bytes_to_map: usize,
     ) -> *mut c_void;
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentThread() -> *mut c_void;
+    fn DuplicateHandle(
+        h_source_process_handle: *mut c_void,
+        h_source_handle: *mut c_void,
+        h_target_process_handle: *mut c_void,
+        lp_target_handle: *mut *mut c_void,
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_options: u32,
+    ) -> i32;
+    fn GetThreadTimes(
+        h_thread: *mut c_void,
+        lp_creation_time: *mut FileTime,
+        lp_exit_time: *mut FileTime,
+        lp_kernel_time: *mut FileTime,
+        lp_user_time: *mut FileTime,
+    ) -> i32;
     fn SetProcessWorkingSetSizeEx(
         h_process: *mut c_void,
         dw_minimum_working_set_size: usize,
@@ -1264,6 +1285,133 @@ pub fn post_close_hwnd(hwnd: isize) {
     }
 }
 
+/// 向隐藏/最小化的主窗口补发一次合成 WM_PAINT，用于排空被 Windows 忽略的 RDW_INTERNALPAINT，
+/// 让 eframe 立即跑完早退帧并返回 ControlFlow::Wait 回到 0% CPU 深度休眠态。
+pub fn post_paint_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        post_message_raw(hwnd as *mut c_void, ffi::WM_PAINT, 0, 0);
+    }
+}
+
+/// 复制当前线程（主 UI 线程）的只读查询句柄，供后台安全阀读取线程 CPU 时间（0 表示失败）
+pub fn duplicate_current_thread_query_handle() -> isize {
+    unsafe {
+        let proc = GetCurrentProcess();
+        let thread = GetCurrentThread();
+        let mut dup: *mut c_void = ptr::null_mut();
+        if DuplicateHandle(
+            proc,
+            thread,
+            proc,
+            &mut dup,
+            THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+        ) != 0
+        {
+            dup as isize
+        } else {
+            0
+        }
+    }
+}
+
+/// 纯内核态读取指定线程累计（内核态 + 用户态）CPU 时间（单位：100 纳秒）
+pub fn query_thread_cpu_time_100ns(thread_handle: isize) -> Option<u64> {
+    if thread_handle == 0 {
+        return None;
+    }
+    let mut creation = FileTime {
+        dw_low_date_time: 0,
+        dw_high_date_time: 0,
+    };
+    let mut exit = FileTime {
+        dw_low_date_time: 0,
+        dw_high_date_time: 0,
+    };
+    let mut kernel = FileTime {
+        dw_low_date_time: 0,
+        dw_high_date_time: 0,
+    };
+    let mut user = FileTime {
+        dw_low_date_time: 0,
+        dw_high_date_time: 0,
+    };
+    let ok = unsafe {
+        GetThreadTimes(
+            thread_handle as *mut c_void,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let k = ((kernel.dw_high_date_time as u64) << 32) | (kernel.dw_low_date_time as u64);
+    let u = ((user.dw_high_date_time as u64) << 32) | (user.dw_low_date_time as u64);
+    Some(k.saturating_add(u))
+}
+
+/// 安全释放原生 Win32 句柄
+pub fn close_handle_raw(handle: isize) {
+    if handle != 0 {
+        unsafe {
+            let _ = CloseHandle(handle as *mut c_void);
+        }
+    }
+}
+
+/// 纯函数：判断主窗口当前是否处于可正常接收 WM_PAINT 的前台/可见非最小化态
+pub(crate) fn should_request_repaint_for_window(
+    visible_flag: bool,
+    hwnd_visible: bool,
+    hwnd_iconic: bool,
+) -> bool {
+    visible_flag && hwnd_visible && !hwnd_iconic
+}
+
+/// 仅当主窗口处于可见且未最小化状态时才请求 egui 重绘（适合进度文字、倒计时等纯视觉刷新）；
+/// 窗口隐藏在系统托盘或最小化期间零唤醒，彻底避免触发 eframe 0.29 在 Windows 隐藏窗口上的 ControlFlow::Poll 空转。
+pub fn request_repaint_if_visible(
+    ctx: &eframe::egui::Context,
+    main_window_visible: &AtomicBool,
+    main_hwnd: Option<isize>,
+) {
+    let visible_flag = main_window_visible.load(Ordering::Acquire);
+    let (hwnd_visible, hwnd_iconic) = match main_hwnd {
+        Some(hwnd) if hwnd != 0 => (is_window_visible_hwnd(hwnd), is_window_iconic_hwnd(hwnd)),
+        _ => (true, false),
+    };
+    if should_request_repaint_for_window(visible_flag, hwnd_visible, hwnd_iconic) {
+        ctx.request_repaint();
+    }
+}
+
+/// 唤醒主线程消费必须处理的后台业务完成事件（如释放 vm.busy、持久化 store.json、同步托盘/空闲监控快照）：
+/// - 主窗口可见且未最小化时：正常调用 `ctx.request_repaint()`；
+/// - 主窗口隐藏在托盘或最小化时：不走 `request_repaint()`（避免推入 ControlFlow::Poll），
+///   改为投递 1 次合成 `WM_PAINT`，主线程执行一次零绘制早退帧完成状态消费与落盘后立即归回 0% CPU 深度休眠。
+pub fn wake_ui_for_state_event(
+    ctx: &eframe::egui::Context,
+    main_window_visible: &AtomicBool,
+    main_hwnd: Option<isize>,
+) {
+    let visible_flag = main_window_visible.load(Ordering::Acquire);
+    let (hwnd_visible, hwnd_iconic) = match main_hwnd {
+        Some(hwnd) if hwnd != 0 => (is_window_visible_hwnd(hwnd), is_window_iconic_hwnd(hwnd)),
+        _ => (true, false),
+    };
+    if should_request_repaint_for_window(visible_flag, hwnd_visible, hwnd_iconic) {
+        ctx.request_repaint();
+    } else if let Some(hwnd) = main_hwnd {
+        if hwnd != 0 {
+            post_paint_hwnd(hwnd);
+        }
+    }
+}
+
 /// 构造写入 Windows 启动项注册表的标准命令行（用双引号包裹路径，兼容含空格与中文目录）
 fn build_autostart_command(exe_path: &Path) -> String {
     format!("\"{}\" --autostart", exe_path.display())
@@ -1972,5 +2120,21 @@ mod tests {
         );
         assert!(build_explorer_select_args(&p, false, false).is_err());
         assert!(build_explorer_select_args(Path::new(""), true, true).is_err());
+    }
+
+    #[test]
+    fn test_hidden_repaint_guard_and_thread_cpu_query() {
+        assert!(should_request_repaint_for_window(true, true, false));
+        assert!(!should_request_repaint_for_window(false, true, false));
+        assert!(!should_request_repaint_for_window(true, false, false));
+        assert!(!should_request_repaint_for_window(true, true, true));
+
+        assert_eq!(query_thread_cpu_time_100ns(0), None);
+        let handle = duplicate_current_thread_query_handle();
+        assert_ne!(handle, 0, "复制当前线程查询句柄应成功");
+        let t1 = query_thread_cpu_time_100ns(handle).expect("应能读取当前线程 CPU 时间");
+        let t2 = query_thread_cpu_time_100ns(handle).expect("重复读取应成功且单调不减");
+        assert!(t2 >= t1);
+        close_handle_raw(handle);
     }
 }

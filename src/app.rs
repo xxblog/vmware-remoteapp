@@ -603,6 +603,7 @@ pub struct VmraCompanionApp {
     background_trim_done: bool,
     main_hwnd: Option<isize>,
     tray: Option<TrayController>,
+    main_window_visible: Arc<AtomicBool>,
     allow_real_exit: Arc<AtomicBool>,
     power_state_epoch: Arc<AtomicU64>,
     hidden_in_tray: bool,
@@ -874,13 +875,19 @@ impl VmraCompanionApp {
             .into(),
         };
 
+        let main_window_visible = Arc::new(AtomicBool::new(!start_hidden));
         let allow_real_exit = Arc::new(AtomicBool::new(false));
         let power_state_epoch = Arc::new(AtomicU64::new(0));
         let tx_idle = tx.clone();
-        let idle_monitor =
-            IdleMonitorHandle::start(cc.egui_ctx.clone(), power_state_epoch.clone(), move |ev| {
+        let idle_monitor = IdleMonitorHandle::start(
+            cc.egui_ctx.clone(),
+            main_window_visible.clone(),
+            main_hwnd,
+            power_state_epoch.clone(),
+            move |ev| {
                 let _ = tx_idle.send(WorkerMsg::IdleEvent(ev));
-            });
+            },
+        );
         let mut app = Self {
             store,
             state_map: HashMap::new(),
@@ -925,6 +932,7 @@ impl VmraCompanionApp {
             background_trim_done: false,
             main_hwnd,
             tray: None,
+            main_window_visible,
             allow_real_exit,
             power_state_epoch,
             hidden_in_tray: start_hidden,
@@ -949,11 +957,13 @@ impl VmraCompanionApp {
         {
             let tx_mig = app.tx.clone();
             let ctx_mig = cc.egui_ctx.clone();
+            let vis_mig = app.main_window_visible.clone();
+            let hwnd_mig = app.main_hwnd;
             thread::spawn(move || {
                 if let Ok(cnt) = rdp_engine::migrate_desktop_shortcuts_to_stable_exe() {
                     if cnt > 0 {
                         let _ = tx_mig.send(WorkerMsg::ShortcutsMigrated(cnt));
-                        ctx_mig.request_repaint();
+                        win_api::wake_ui_for_state_event(&ctx_mig, &vis_mig, hwnd_mig);
                     }
                 }
             });
@@ -976,9 +986,11 @@ impl VmraCompanionApp {
         F: FnOnce(&Sender<WorkerMsg>, &egui::Context) + Send + 'static,
     {
         let tx = self.tx.clone();
+        let visible = self.main_window_visible.clone();
+        let main_hwnd = self.main_hwnd;
         thread::spawn(move || {
             task(&tx, &ctx);
-            ctx.request_repaint();
+            win_api::wake_ui_for_state_event(&ctx, &visible, main_hwnd);
         });
     }
 
@@ -1446,6 +1458,7 @@ impl VmraCompanionApp {
             self.main_hwnd.unwrap_or(0),
             ctx.clone(),
             snap,
+            self.main_window_visible.clone(),
             self.allow_real_exit.clone(),
             self.power_state_epoch.clone(),
         );
@@ -1522,9 +1535,9 @@ impl VmraCompanionApp {
         self.push_log(
             LogLevel::Info,
             if i18n::is_en() {
-                format!("Snoozed idle auto-reclaim for '{}' by {} min", name, mins)
+                format!("Snoozed idle auto-power for '{}' by {} min", name, mins)
             } else {
-                format!("已将「{}」的空闲自动回收延后 {} 分钟", name, mins)
+                format!("已将「{}」的空闲自动挂起/关机延后 {} 分钟", name, mins)
             },
         );
     }
@@ -1552,19 +1565,20 @@ impl VmraCompanionApp {
                 tray.shutdown();
             }
             self.hidden_in_tray = false;
+            self.main_window_visible.store(true, Ordering::Release);
         }
         if self.save_store_checked() {
             self.push_log(
                 LogLevel::Success,
                 if enabled {
                     tr(
-                        "已开启系统托盘与速启：右键托盘可快速启动应用或控制虚拟机，关闭窗口将收进托盘",
-                        "System tray enabled: right-click tray to quick-launch apps or manage VMs; closing hides to tray",
+                        "已开启系统托盘：关闭窗口将收进托盘，右键可快速启动应用或控制虚拟机",
+                        "System tray enabled: closing hides to tray; right-click tray to launch apps or manage VMs",
                     )
                 } else {
                     tr(
-                        "已关闭系统托盘驻留：点击窗口关闭将直接退出程序",
-                        "System tray disabled: closing the window will exit the application",
+                        "已关闭系统托盘驻留：关闭窗口将直接退出",
+                        "System tray disabled: closing the window will quit",
                     )
                 },
             );
@@ -1632,12 +1646,18 @@ impl VmraCompanionApp {
         self.ensure_tray_active(ctx);
         self.sync_tray_snapshot_if_needed();
         self.hidden_in_tray = true;
+        self.main_window_visible.store(false, Ordering::Release);
+        self.background_trim_done = true;
+        self.startup_trim_done = true;
         self.release_candidate_textures();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         if let Some(hwnd) = self.main_hwnd {
             win_api::hide_window_hwnd(hwnd);
         }
         self.window_cloak.reveal_now();
+        if let Some(ref tray) = self.tray {
+            tray.notify_hidden_settle();
+        }
         trim_process_working_set();
     }
 
@@ -1673,6 +1693,7 @@ impl VmraCompanionApp {
             match ev {
                 TrayEvent::ShowMain => {
                     self.hidden_in_tray = false;
+                    self.main_window_visible.store(true, Ordering::Release);
                     self.pending_initial_hide_frames = 0;
                     self.window_cloak.reveal_and_show();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1898,9 +1919,9 @@ impl VmraCompanionApp {
         self.push_log(
             LogLevel::Info,
             if i18n::is_en() {
-                format!("Syncing published apps and icons from '{}'...", vm.name)
+                format!("Syncing added apps and icons from '{}'...", vm.name)
             } else {
-                format!("正在同步「{}」已发布应用与原生图标...", vm.name)
+                format!("正在同步「{}」已添加应用与图标...", vm.name)
             },
         );
         let custom = self.store.custom_vmrun_path.clone();
@@ -2012,7 +2033,7 @@ impl VmraCompanionApp {
     ) {
         if apps.is_empty()
             || self.is_vm_busy(&vm.id)
-            || !self.require_password_or_redirect(&vm, tr("添加应用", "publish apps"))
+            || !self.require_password_or_redirect(&vm, tr("添加应用", "add apps"))
         {
             return;
         }
@@ -2020,7 +2041,7 @@ impl VmraCompanionApp {
         self.push_log(
             LogLevel::Info,
             if i18n::is_en() {
-                format!("Publishing {} app(s) to '{}'...", apps.len(), vm.name)
+                format!("Adding {} app(s) to '{}'...", apps.len(), vm.name)
             } else {
                 format!("正在向「{}」添加 {} 个应用...", vm.name, apps.len())
             },
@@ -2133,6 +2154,8 @@ impl VmraCompanionApp {
         };
         self.push_log(LogLevel::Info, start_msg);
 
+        let vis_progress = self.main_window_visible.clone();
+        let hwnd_progress = self.main_hwnd;
         self.spawn_worker(ctx, move |tx, ctx_ref| {
             let tx_p = tx.clone();
             let ctx_p = ctx_ref.clone();
@@ -2142,7 +2165,7 @@ impl VmraCompanionApp {
                 None,
                 move |msg| {
                     let _ = tx_p.send(WorkerMsg::Progress(msg));
-                    ctx_p.request_repaint();
+                    win_api::request_repaint_if_visible(&ctx_p, &vis_progress, hwnd_progress);
                 },
             );
             let done_msg = match wake_res {
@@ -2407,7 +2430,7 @@ impl VmraCompanionApp {
                 self.push_log(
                     LogLevel::Success,
                     if i18n::is_en() {
-                        format!("Sync complete: {} published RemoteApp(s)", cnt)
+                        format!("Sync complete: {} RemoteApp(s) found", cnt)
                     } else {
                         format!("同步完成：共获取 {} 个 RemoteApp", cnt)
                     },
@@ -2502,7 +2525,7 @@ impl VmraCompanionApp {
                         LogLevel::Warn,
                         if i18n::is_en() {
                             format!(
-                                "Published {} app(s), but missing path(s) detected in VM: {}",
+                                "Added {} app(s), but missing path(s) detected in VM: {}",
                                 cnt,
                                 outcome.missing_paths.join(", ")
                             )
@@ -2518,7 +2541,7 @@ impl VmraCompanionApp {
                     self.push_log(
                         LogLevel::Success,
                         if i18n::is_en() {
-                            format!("Published {} app(s) to VM", cnt)
+                            format!("Added {} app(s) to VM", cnt)
                         } else {
                             format!("已成功添加 {} 个应用到虚拟机", cnt)
                         },
@@ -2528,7 +2551,7 @@ impl VmraCompanionApp {
             Err(e) => self.push_log(
                 LogLevel::Error,
                 if i18n::is_en() {
-                    format!("Publish failed: {}", e)
+                    format!("Failed to add apps: {}", e)
                 } else {
                     format!("添加失败：{}", e)
                 },
@@ -2902,7 +2925,7 @@ impl VmraCompanionApp {
                                 LogLevel::Warn,
                                 if i18n::is_en() {
                                     format!(
-                                        "Idle auto-reclaim ({}) failed for '{}': {}",
+                                        "Idle auto-power ({}) failed for '{}': {}",
                                         verb_en, ev.vm_name, e
                                     )
                                 } else {
@@ -3099,10 +3122,20 @@ impl VmraCompanionApp {
             .main_hwnd
             .map(win_api::is_window_visible_hwnd)
             .unwrap_or(true);
+        let hwnd_iconic = self
+            .main_hwnd
+            .map(win_api::is_window_iconic_hwnd)
+            .unwrap_or(false);
         if self.hidden_in_tray && self.pending_initial_hide_frames == 0 && hwnd_visible {
             // 若由二次启动单实例唤醒直接通过 Win32 ShowWindow 显窗，需同步刷新 winit 的 Visible 状态
             self.hidden_in_tray = false;
+            self.main_window_visible.store(true, Ordering::Release);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        // 主窗口已藏入托盘或最小化到任务栏时，绝不调度 request_repaint_after 定时唤醒，避免触发隐藏态空转
+        if self.hidden_in_tray || !hwnd_visible || hwnd_iconic {
+            self.was_focused = false;
+            return;
         }
         let focused = hwnd_visible && ctx.input(|i| i.focused);
         if focused {
@@ -3174,12 +3207,40 @@ impl eframe::App for VmraCompanionApp {
                 }
             }
         }
+        let hwnd_visible = self
+            .main_hwnd
+            .map(win_api::is_window_visible_hwnd)
+            .unwrap_or(true);
+        let hwnd_iconic = self
+            .main_hwnd
+            .map(win_api::is_window_iconic_hwnd)
+            .unwrap_or(false);
+        if self.pending_initial_hide_frames == 0 && !self.window_cloak.is_cloaked() {
+            if self.hidden_in_tray && hwnd_visible {
+                // 若由二次启动单实例唤醒直接通过 Win32 ShowWindow 显窗，立即恢复可见状态
+                self.hidden_in_tray = false;
+                self.main_window_visible.store(true, Ordering::Release);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+            if (self.hidden_in_tray && !hwnd_visible) || hwnd_iconic {
+                // 主窗口隐藏在托盘或最小化到任务栏时零绘制早退，绝不请求下一帧重绘，
+                // 让 eframe 立即返回 EventResult::Wait，将主线程切回 0% CPU 休眠态。
+                self.sync_tray_snapshot_if_needed();
+                self.sync_idle_monitor_snapshot();
+                self.was_focused = false;
+                return;
+            }
+        }
         self.startup_frames_drawn = self.startup_frames_drawn.saturating_add(1);
         if self.pending_initial_hide_frames > 0 {
             self.pending_initial_hide_frames -= 1;
             if self.pending_initial_hide_frames == 0 {
-                // eframe 首帧 post_rendering 已执行完毕，此时立刻隐藏窗口再摘除斗篷，做到真正 0 闪现静默驻留托盘
+                // eframe 首帧 post_rendering 已执行完毕，此时立刻隐藏窗口再摘除斗篷并直接早退，
+                // 避免继续绘制一整帧把刚裁剪的工作集换入内存或让开屏 Spinner 触发多余重绘。
                 self.hide_to_tray(ctx);
+                self.sync_tray_snapshot_if_needed();
+                self.sync_idle_monitor_snapshot();
+                return;
             } else {
                 ctx.request_repaint();
             }

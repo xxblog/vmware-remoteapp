@@ -310,7 +310,7 @@ fn ui_manual_add_exe_card(
                     || (primary_btn(
                         ui,
                         Some(CmdIcon::Plus),
-                        tr("直接添加", "Publish"),
+                        tr("直接添加", "Add"),
                         !vm_busy && has_path,
                         false,
                     )
@@ -450,7 +450,7 @@ fn ui_discover_toolbar_and_batch_bar(
         .unwrap_or(false);
     if multi_now {
         ui.add_space(8.0);
-        let add_lbl = format!("{} ({})", tr("添加", "Publish"), sel_count);
+        let add_lbl = format!("{} ({})", tr("添加", "Add"), sel_count);
         let bar_res = batch_action_bar(ui, sel_count, unadded_cnt, all_selected, |ui| {
             if primary_btn(
                 ui,

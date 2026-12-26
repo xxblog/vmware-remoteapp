@@ -140,9 +140,9 @@ fn ui_inspector_body(
                     ui,
                     CmdIcon::Close,
                     if is_drawer {
-                        tr("关闭检视抽屉 (Esc)", "Close Inspector (Esc)")
+                        tr("关闭右侧栏 (Esc)", "Close Sidebar (Esc)")
                     } else {
-                        tr("隐藏检视栏 (Ctrl+I)", "Hide Inspector (Ctrl+I)")
+                        tr("隐藏右侧栏 (Ctrl+I)", "Hide Sidebar (Ctrl+I)")
                     },
                     true,
                     false,
@@ -213,17 +213,17 @@ fn resolve_inspector_target_indices(
                         .position(|a| a.alias == alias)
                     {
                         return (
-                            tr("应用检视器", "App Inspector"),
+                            tr("应用详情", "App Details"),
                             InspectorTarget::App { vm_idx, app_idx },
                         );
                     }
                 }
             }
-            (tr("控制台总览", "Overview"), InspectorTarget::Overview)
+            (tr("状态概览", "Overview"), InspectorTarget::Overview)
         }
         ActiveTab::Vm(vm_id) => {
             let Some(vm_idx) = vms.iter().position(|v| v.id == *vm_id) else {
-                return (tr("控制台总览", "Overview"), InspectorTarget::Overview);
+                return (tr("状态概览", "Overview"), InspectorTarget::Overview);
             };
             if let Some((VmSubView::Apps, Some(alias))) = vm_subview_and_sel {
                 if let Some(app_idx) = vms[vm_idx]
@@ -232,14 +232,14 @@ fn resolve_inspector_target_indices(
                     .position(|a| a.alias == alias)
                 {
                     return (
-                        tr("应用检视器", "App Inspector"),
+                        tr("应用详情", "App Details"),
                         InspectorTarget::App { vm_idx, app_idx },
                     );
                 }
             }
             (tr("虚拟机控制", "VM Control"), InspectorTarget::Vm { vm_idx })
         }
-        _ => (tr("控制台总览", "Overview"), InspectorTarget::Overview),
+        _ => (tr("状态概览", "Overview"), InspectorTarget::Overview),
     }
 }
 
@@ -616,11 +616,11 @@ fn ui_vm_control_card(
         .iter()
         .find(|p| p.id == vm.preset_id)
         .map(preset_display_name)
-        .unwrap_or(tr("默认", "Default"));
+        .unwrap_or(tr("默认", "Standard"));
 
     if compact_header {
         ui.label(
-            egui::RichText::new(tr("所属主机控制", "Host VM Control"))
+            egui::RichText::new(tr("所属虚拟机控制", "VM Control"))
                 .size(11.0)
                 .strong()
                 .color(CmdPalette::TEXT_3),
@@ -791,7 +791,7 @@ fn ui_vm_control_card(
                             )
                             .on_hover_text(tr(
                                 "顺延一个空闲周期再检测",
-                                "Postpone auto-reclaim by one idle cycle",
+                                "Postpone idle auto-power by one cycle",
                             ))
                             .clicked()
                             {
@@ -1000,6 +1000,12 @@ fn ui_vm_health_summary(
     ui.add_space(4.0);
 
     if let Some(items) = health_items {
+        let vm_rdp_port = app
+            .store
+            .vms
+            .get(vm_idx)
+            .map(|v| v.rdp_port)
+            .unwrap_or(crate::model::DEFAULT_RDP_PORT);
         let ok_cnt = items.iter().filter(|x| x.level == "ok").count();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1012,8 +1018,9 @@ fn ui_vm_health_summary(
                     egui::Rounding::same(3.0),
                     col,
                 );
+                let (item_title, item_detail) = i18n::localize_health_item(it, vm_rdp_port);
                 dresp.on_hover_ui(|ui| {
-                    ui.label(format!("{}\n{}", it.title, it.detail));
+                    ui.label(format!("{}\n{}", item_title, item_detail));
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1068,14 +1075,14 @@ fn ui_global_overview_card(
         draw_stat_tile(
             ui,
             stat_w,
-            tr("在线主机", "Online VMs"),
+            tr("运行中虚拟机", "Running VMs"),
             &format!("{}/{}", running_vms, total_vms),
             CmdPalette::GREEN,
         );
         draw_stat_tile(
             ui,
             stat_w,
-            tr("已发布应用", "Published Apps"),
+            tr("已添加应用", "Added Apps"),
             &format!("{}", total_apps),
             CmdPalette::ACCENT_HOVER,
         );

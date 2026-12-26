@@ -892,14 +892,15 @@ pub fn builtin_presets_ref() -> &'static [RdpPreset] {
         vec![
             RdpPreset {
                 id: "balanced".into(),
-                name: "均衡日常".into(),
-                summary: "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度".into(),
+                name: "默认".into(),
+                summary: "默认推荐：不共享本地磁盘，兼顾清晰度与流畅度".into(),
                 ..RdpPreset::default()
             },
             RdpPreset {
                 id: "hidpi".into(),
-                name: "4K 极清".into(),
-                summary: "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘".into(),
+                name: "高分屏（2K/4K）".into(),
+                summary: "适合 2K/4K 屏幕：32 位色不压缩、字体平滑与视频加速，不共享本地磁盘"
+                    .into(),
                 desktop_width: 1920,
                 desktop_height: 1080,
                 menu_anims: true,
@@ -908,8 +909,8 @@ pub fn builtin_presets_ref() -> &'static [RdpPreset] {
             },
             RdpPreset {
                 id: "full_io".into(),
-                name: "办公外设协作".into(),
-                summary: "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）"
+                name: "共享磁盘与外设".into(),
+                summary: "共享本机磁盘、打印机与麦克风，适合信任的办公虚拟机（可改仅共享指定盘符）"
                     .into(),
                 drive_mode: DriveRedirectMode::All,
                 printers: true,
@@ -918,8 +919,8 @@ pub fn builtin_presets_ref() -> &'static [RdpPreset] {
             },
             RdpPreset {
                 id: "win7_fast".into(),
-                name: "Win7 / 极速轻量".into(),
-                summary: "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源"
+                name: "轻量（兼容 Win7）".into(),
+                summary: "关闭外设共享，使用 16 位色、数据压缩与 Win7 兼容模式，更省内存与 CPU"
                     .into(),
                 audio_mode: AudioOutputMode::Mute,
                 multimon: false,
@@ -942,6 +943,42 @@ pub fn builtin_presets_ref() -> &'static [RdpPreset] {
 
 pub fn builtin_presets() -> Vec<RdpPreset> {
     builtin_presets_ref().to_vec()
+}
+
+/// 兼容升级：将老版本 `store.json` 中尚未被用户自定义改名的旧内置预设名称与简介平滑迁移到新版表述
+pub fn migrate_legacy_builtin_preset_labels(presets: &mut [RdpPreset]) {
+    let factory = builtin_presets_ref();
+    for preset in presets.iter_mut() {
+        let Some(def) = factory.iter().find(|f| f.id == preset.id) else {
+            continue;
+        };
+        let is_legacy_name = match preset.id.as_str() {
+            "balanced" => matches!(preset.name.as_str(), "均衡日常" | "Balanced"),
+            "hidpi" => matches!(preset.name.as_str(), "4K 极清" | "4K Ultra Sharp"),
+            "full_io" => matches!(preset.name.as_str(), "办公外设协作" | "Office Peripherals"),
+            "win7_fast" => matches!(preset.name.as_str(), "Win7 / 极速轻量" | "Win7 / Lightweight"),
+            _ => false,
+        };
+        if is_legacy_name {
+            preset.name = def.name.clone();
+        }
+        let is_legacy_summary = match preset.id.as_str() {
+            "balanced" => preset.summary == "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度",
+            "hidpi" => preset.summary == "无压缩真彩画质 + 字体平滑 + 视频加速，默认不共享本地磁盘",
+            "full_io" => {
+                preset.summary
+                    == "可信办公环境：同时开启本地磁盘、打印机与麦克风（可改仅共享指定盘符）"
+            }
+            "win7_fast" => {
+                preset.summary
+                    == "零外设透传、低带宽强压缩、16 位色与 Win7 兼容跳过，最省内存与 CPU 资源"
+            }
+            _ => false,
+        };
+        if is_legacy_summary {
+            preset.summary = def.summary.clone();
+        }
+    }
 }
 
 /// FNV-1a 32-bit 稳定短哈希（供纯中文名生成稳定 ASCII 别名）
@@ -1210,5 +1247,22 @@ mod tests {
         assert_eq!(builtins[3].audio_mode, AudioOutputMode::Mute);
         assert_eq!(builtins[3].connection_profile, ConnectionProfile::LowBandwidth);
         assert!(!builtins[3].desktop_fullscreen);
+    }
+
+    #[test]
+    fn test_migrate_legacy_builtin_preset_labels_preserves_custom_names() {
+        let mut presets = builtin_presets();
+        presets[0].name = "均衡日常".into();
+        presets[0].summary = "日常推荐：默认不共享本地磁盘，兼顾清晰度与流畅度".into();
+        presets[1].name = "4K 极清".into();
+        presets[2].name = "我的办公专用".into();
+        presets[3].name = "Win7 / 极速轻量".into();
+
+        migrate_legacy_builtin_preset_labels(&mut presets);
+        assert_eq!(presets[0].name, "默认");
+        assert_eq!(presets[0].summary, builtin_presets_ref()[0].summary);
+        assert_eq!(presets[1].name, "高分屏（2K/4K）");
+        assert_eq!(presets[2].name, "我的办公专用");
+        assert_eq!(presets[3].name, "轻量（兼容 Win7）");
     }
 }

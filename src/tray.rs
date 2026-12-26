@@ -11,8 +11,8 @@ use crate::win_api::ffi::{
     get_window_user_data, set_window_user_data, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetMessageW, GetModuleHandleW, MsgW, PostQuitMessage, RegisterClassExW,
     TranslateMessage, WndClassExW, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WM_TRAY_FORCE_EXIT, WM_TRAY_REFRESH_ICON, WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WM_TIMER, WM_TRAY_FORCE_EXIT, WM_TRAY_REFRESH_ICON, WM_TRAY_SETTLE_HIDDEN, WM_TRAY_SHUTDOWN,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -37,6 +37,10 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_WATCH_TIMER_ID: usize = 1;
 const TRAY_WATCH_INTERVAL_MS: u32 = 2000;
+const TRAY_SETTLE_TIMER_ID: usize = 2;
+const TRAY_SETTLE_DELAY_MS: u32 = 80;
+const TRAY_SETTLE_PASSES: u8 = 2;
+const HIDDEN_MAIN_CPU_SPIN_THRESHOLD_MS: u64 = 150;
 
 const IMAGE_ICON: u32 = 1;
 const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
@@ -391,16 +395,12 @@ fn build_tray_menu_spec(
         id
     };
 
-    // 1. 顶部窗口显隐项（默认加粗项为打开/前置主窗口）
+    // 1. 顶部窗口显隐项（默认加粗项，统一叫「显示主窗口」）
+    let _ = main_visible;
     let show_id = alloc(TrayMenuAction::ShowMain);
     root_items.push(TrayMenuItem::Action {
         id: show_id,
-        label: if main_visible {
-            tr("显示主窗口", "Show Main Window")
-        } else {
-            tr("打开主窗口", "Open Main Window")
-        }
-        .into(),
+        label: tr("显示主窗口", "Show Main Window").into(),
         icon: None,
         starred: false,
         enabled: true,
@@ -599,12 +599,12 @@ fn build_tray_menu_spec(
         }
     }
 
-    // 4. 彻底退出程序
+    // 4. 彻底退出软件
     root_items.push(TrayMenuItem::Separator);
     let exit_id = alloc(TrayMenuAction::Exit);
     root_items.push(TrayMenuItem::Action {
         id: exit_id,
-        label: tr("退出程序", "Quit").into(),
+        label: tr("退出", "Quit").into(),
         icon: None,
         starred: false,
         enabled: true,
@@ -619,6 +619,9 @@ pub type SharedTraySnapshot = Arc<Mutex<Arc<TraySnapshot>>>;
 
 struct TrayThreadState {
     main_hwnd: isize,
+    main_thread_handle: isize,
+    main_window_visible: Arc<AtomicBool>,
+    settle_pending: Arc<AtomicBool>,
     tray_hwnd_slot: Arc<AtomicIsize>,
     ctx: egui::Context,
     snapshot: SharedTraySnapshot,
@@ -639,12 +642,24 @@ struct TrayThreadState {
     sync_in_flight: Arc<AtomicBool>,
     app_icon_cache: TrayAppIconCache,
     menu_open: bool,
+    settle_steps_remaining: u8,
+    last_hidden_main_cpu_100ns: Option<u64>,
+}
+
+impl Drop for TrayThreadState {
+    fn drop(&mut self) {
+        if self.main_thread_handle != 0 {
+            win_api::close_handle_raw(self.main_thread_handle);
+            self.main_thread_handle = 0;
+        }
+    }
 }
 
 /// 零依赖原生 Win32 系统托盘控制器（独立轻量消息线程，异步无阻塞启动，支持左键还原、右键速启与 Explorer 重启自愈）
 pub struct TrayController {
     tray_hwnd: Arc<AtomicIsize>,
     shutdown_requested: Arc<AtomicBool>,
+    settle_pending: Arc<AtomicBool>,
     icon_cache_epoch: Arc<AtomicU64>,
     snapshot: SharedTraySnapshot,
     rx: Receiver<TrayEvent>,
@@ -656,6 +671,7 @@ impl TrayController {
         main_hwnd: isize,
         ctx: egui::Context,
         initial_snapshot: TraySnapshot,
+        main_window_visible: Arc<AtomicBool>,
         allow_real_exit: Arc<AtomicBool>,
         power_state_epoch: Arc<AtomicU64>,
     ) -> Self {
@@ -665,8 +681,12 @@ impl TrayController {
         let tray_hwnd_for_thread = tray_hwnd.clone();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let shutdown_for_thread = shutdown_requested.clone();
+        let settle_pending = Arc::new(AtomicBool::new(false));
+        let settle_for_thread = settle_pending.clone();
         let icon_cache_epoch = Arc::new(AtomicU64::new(0));
         let icon_epoch_for_thread = icon_cache_epoch.clone();
+        // 在主 UI 线程上下文复制自身只读查询句柄，供托盘安全阀 0 成本检测隐藏态异常空转
+        let main_thread_handle = win_api::duplicate_current_thread_query_handle();
         let (event_tx, event_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
@@ -674,6 +694,9 @@ impl TrayController {
             .spawn(move || {
                 run_tray_thread(
                     main_hwnd,
+                    main_thread_handle,
+                    main_window_visible,
+                    settle_for_thread,
                     ctx,
                     snapshot_for_thread,
                     allow_real_exit,
@@ -685,10 +708,14 @@ impl TrayController {
                 );
             })
             .ok();
+        if handle.is_none() && main_thread_handle != 0 {
+            win_api::close_handle_raw(main_thread_handle);
+        }
 
         Self {
             tray_hwnd,
             shutdown_requested,
+            settle_pending,
             icon_cache_epoch,
             snapshot,
             rx: event_rx,
@@ -716,13 +743,23 @@ impl TrayController {
         post_tray_icon_refresh(&self.tray_hwnd);
     }
 
+    /// 主窗口刚隐藏到托盘后请求一次 80ms×2 延迟排空 WM_PAINT，彻底消除 eframe ControlFlow::Poll 残留空转
+    pub fn notify_hidden_settle(&self) {
+        // 先置 settle_pending 再读 tray_hwnd（SeqCst 配合托盘线程先写 tray_hwnd 再 swap settle_pending），杜绝启动竞态丢失
+        self.settle_pending.store(true, Ordering::SeqCst);
+        let hwnd = self.tray_hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            win_api::post_message_raw(hwnd as *mut c_void, WM_TRAY_SETTLE_HIDDEN, 0, 0);
+        }
+    }
+
     pub fn try_recv(&self) -> Option<TrayEvent> {
         self.rx.try_recv().ok()
     }
 
     pub fn shutdown(&mut self) {
-        self.shutdown_requested.store(true, Ordering::Release);
-        let hwnd = self.tray_hwnd.swap(0, Ordering::AcqRel);
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        let hwnd = self.tray_hwnd.swap(0, Ordering::SeqCst);
         if hwnd != 0 {
             let h = hwnd as *mut c_void;
             win_api::post_message_raw(h, WM_CANCELMODE, 0, 0);
@@ -881,6 +918,8 @@ fn spawn_async_tray_state_refresh(state: &TrayThreadState) -> bool {
     let epoch_arc = state.power_state_epoch.clone();
     let event_tx = state.event_tx.clone();
     let ctx = state.ctx.clone();
+    let main_window_visible = state.main_window_visible.clone();
+    let main_hwnd = state.main_hwnd;
     let in_flight = state.sync_in_flight.clone();
     let tray_hwnd_slot = state.tray_hwnd_slot.clone();
 
@@ -913,7 +952,11 @@ fn spawn_async_tray_state_refresh(state: &TrayThreadState) -> bool {
                             states: fresh_states,
                             scan_start_epoch: pre_epoch,
                         });
-                        ctx.request_repaint();
+                        win_api::wake_ui_for_state_event(
+                            &ctx,
+                            &main_window_visible,
+                            Some(main_hwnd),
+                        );
                     }
                 }
             }
@@ -931,7 +974,14 @@ fn spawn_self_cli(args: &[&str]) {
     }
 }
 
-fn notify_show_main(state: &TrayThreadState) {
+fn notify_show_main(hwnd: *mut c_void, state: &mut TrayThreadState) {
+    unsafe {
+        let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
+    }
+    state.settle_pending.store(false, Ordering::Release);
+    state.settle_steps_remaining = 0;
+    state.last_hidden_main_cpu_100ns = None;
+    state.main_window_visible.store(true, Ordering::Release);
     win_api::show_and_focus_hwnd(state.main_hwnd);
     let _ = state.event_tx.send(TrayEvent::ShowMain);
     state.ctx.request_repaint();
@@ -965,6 +1015,8 @@ fn dispatch_tray_power(
     let snap = state.snapshot.clone();
     let tx = state.event_tx.clone();
     let ctx = state.ctx.clone();
+    let main_window_visible = state.main_window_visible.clone();
+    let main_hwnd = state.main_hwnd;
     let epoch = state.power_state_epoch.clone();
     let tray_hwnd_slot = state.tray_hwnd_slot.clone();
     epoch.fetch_add(1, Ordering::SeqCst);
@@ -993,15 +1045,20 @@ fn dispatch_tray_power(
             action,
             res,
         });
-        ctx.request_repaint();
+        win_api::wake_ui_for_state_event(&ctx, &main_window_visible, Some(main_hwnd));
 
         if need_ip {
             let ip = vmware_bridge::wait_for_guest_ip_after_boot(&custom_vmrun, &target.vmx_path);
+            if let Some(ref fresh_ip) = ip {
+                if let Ok(mut g) = snap.lock() {
+                    Arc::make_mut(&mut *g).set_vm_ip_by_id(&target.vm_id, fresh_ip);
+                }
+            }
             let _ = tx.send(TrayEvent::BootIpReady {
                 vm_id: target.vm_id,
                 ip,
             });
-            ctx.request_repaint();
+            win_api::wake_ui_for_state_event(&ctx, &main_window_visible, Some(main_hwnd));
         }
     });
 }
@@ -1015,6 +1072,8 @@ fn dispatch_tray_batch_power(
     let snap = state.snapshot.clone();
     let tx = state.event_tx.clone();
     let ctx = state.ctx.clone();
+    let main_window_visible = state.main_window_visible.clone();
+    let main_hwnd = state.main_hwnd;
     let epoch = state.power_state_epoch.clone();
     let tray_hwnd_slot = state.tray_hwnd_slot.clone();
     let next_state = action.next_run_state();
@@ -1081,8 +1140,13 @@ fn dispatch_tray_batch_power(
             })
         };
         let _ = tx.send(TrayEvent::BatchPowerDone(summary));
-        ctx.request_repaint();
+        win_api::wake_ui_for_state_event(&ctx, &main_window_visible, Some(main_hwnd));
     });
+}
+
+/// 纯函数：判断隐藏/最小化态主线程在 2 秒窗口内是否出现异常忙等空转，需要补发 1 次合成 WM_PAINT 归位
+fn should_send_hidden_paint_settle(delta_ms: u64) -> bool {
+    delta_ms >= HIDDEN_MAIN_CPU_SPIN_THRESHOLD_MS
 }
 
 /// 纯函数：判断托盘“退出程序”时主窗口是否处于 Windows 不派发 WM_PAINT 的隐藏/最小化态，
@@ -1101,6 +1165,7 @@ unsafe fn perform_graceful_app_exit(hwnd: *mut c_void, state: &mut TrayThreadSta
         // 先等待可能进行中的写盘安全落盘，再清理定时器并销毁托盘宿主窗口后退出进程，由内核立刻释放单实例互斥锁。
         crate::store::flush_pending_store_io();
         let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
+        let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
         state.tray_hwnd_slot.store(0, Ordering::Release);
         set_window_user_data(hwnd, 0);
         let _ = DestroyWindow(hwnd);
@@ -1127,7 +1192,7 @@ unsafe fn execute_tray_menu_action(
     action: TrayMenuAction,
 ) {
     match action {
-        TrayMenuAction::ShowMain => notify_show_main(state),
+        TrayMenuAction::ShowMain => notify_show_main(hwnd, state),
         TrayMenuAction::LaunchApp { vm_id, alias } => {
             spawn_self_cli(&["--launch", &vm_id, &alias]);
         }
@@ -1164,7 +1229,16 @@ unsafe fn execute_tray_menu_action(
 /// 仅在刚刚开关机未满 2 秒的极罕见瞬间，0.3ms 进程快照检测到变化后才补查一次确保状态 100% 准确。
 unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadState) {
     let cur_pids = win_api::list_vmware_vmx_pids();
-    let (mut snap, main_hwnd, pids_just_changed, snapshot_arc, epoch_arc, event_tx, ctx) = {
+    let (
+        mut snap,
+        main_hwnd,
+        main_window_visible,
+        pids_just_changed,
+        snapshot_arc,
+        epoch_arc,
+        event_tx,
+        ctx,
+    ) = {
         let state = &mut *state_ptr;
         if state.menu_open {
             return;
@@ -1185,6 +1259,7 @@ unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadSt
         (
             snap,
             state.main_hwnd,
+            state.main_window_visible.clone(),
             changed,
             state.snapshot.clone(),
             state.power_state_epoch.clone(),
@@ -1213,7 +1288,11 @@ unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadSt
                         states: fresh_states,
                         scan_start_epoch: pre_epoch,
                     });
-                    ctx.request_repaint();
+                    win_api::wake_ui_for_state_event(
+                        &ctx,
+                        &main_window_visible,
+                        Some(main_hwnd),
+                    );
                 }
             }
         } else {
@@ -1277,7 +1356,7 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_TRAY_CALLBACK => {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 match mouse_msg {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => notify_show_main(&*state_ptr),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => notify_show_main(hwnd, &mut *state_ptr),
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_context_menu(hwnd, state_ptr),
                     _ => {}
                 }
@@ -1287,9 +1366,56 @@ unsafe extern "system" fn tray_wnd_proc(
                 sync_tray_icon_appearance(hwnd, &mut *state_ptr);
                 return 0;
             }
+            WM_TRAY_SETTLE_HIDDEN => {
+                let state = &mut *state_ptr;
+                state.settle_pending.store(false, Ordering::SeqCst);
+                // eframe 响应 CloseRequested 会执行双帧重绘（double-repaint），连续两次 80ms 排空可秒归 0% CPU
+                state.settle_steps_remaining = TRAY_SETTLE_PASSES;
+                let _ = SetTimer(hwnd, TRAY_SETTLE_TIMER_ID, TRAY_SETTLE_DELAY_MS, ptr::null());
+                return 0;
+            }
+            WM_TIMER if wparam == TRAY_SETTLE_TIMER_ID => {
+                let state = &mut *state_ptr;
+                let still_hidden = state.main_hwnd != 0
+                    && (!win_api::is_window_visible_hwnd(state.main_hwnd)
+                        || win_api::is_window_iconic_hwnd(state.main_hwnd));
+                if still_hidden && state.settle_steps_remaining > 0 {
+                    state.settle_steps_remaining -= 1;
+                    win_api::post_paint_hwnd(state.main_hwnd);
+                    state.last_hidden_main_cpu_100ns =
+                        win_api::query_thread_cpu_time_100ns(state.main_thread_handle);
+                    if state.settle_steps_remaining == 0 {
+                        let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
+                    }
+                } else {
+                    state.settle_steps_remaining = 0;
+                    let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
+                }
+                return 0;
+            }
             WM_TIMER if wparam == TRAY_WATCH_TIMER_ID => {
                 let state = &mut *state_ptr;
                 sync_tray_icon_appearance(hwnd, state);
+                // 隐藏/最小化防空转安全阀：检测主线程是否因 OS 系统广播等意外陷入 eframe ControlFlow::Poll 忙等，
+                // 若 2 秒内主线程异常消耗 > 150ms CPU，立刻补发 1 次合成 WM_PAINT 让其归位回 0% 休眠态。
+                let main_non_drawing = state.main_hwnd != 0
+                    && (!win_api::is_window_visible_hwnd(state.main_hwnd)
+                        || win_api::is_window_iconic_hwnd(state.main_hwnd));
+                if main_non_drawing {
+                    if let Some(cpu_100ns) =
+                        win_api::query_thread_cpu_time_100ns(state.main_thread_handle)
+                    {
+                        if let Some(prev) = state.last_hidden_main_cpu_100ns {
+                            let delta_ms = cpu_100ns.saturating_sub(prev) / 10_000;
+                            if should_send_hidden_paint_settle(delta_ms) {
+                                win_api::post_paint_hwnd(state.main_hwnd);
+                            }
+                        }
+                        state.last_hidden_main_cpu_100ns = Some(cpu_100ns);
+                    }
+                } else {
+                    state.last_hidden_main_cpu_100ns = None;
+                }
                 if !state.menu_open {
                     let cur_pids = win_api::list_vmware_vmx_pids();
                     if cur_pids != state.last_vmx_pids {
@@ -1316,6 +1442,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_TRAY_SHUTDOWN => {
                 let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
+                let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
                 ensure_tray_icon_state(hwnd, &mut *state_ptr, false);
                 // 先清空 user_data 再 DestroyWindow，防止同步 WM_DESTROY 重入时重复借用 state_ptr
                 set_window_user_data(hwnd, 0);
@@ -1324,6 +1451,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TRAY_WATCH_TIMER_ID);
+                let _ = KillTimer(hwnd, TRAY_SETTLE_TIMER_ID);
                 ensure_tray_icon_state(hwnd, &mut *state_ptr, false);
                 PostQuitMessage(0);
                 return 0;
@@ -1338,8 +1466,12 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tray_thread(
     main_hwnd: isize,
+    main_thread_handle: isize,
+    main_window_visible: Arc<AtomicBool>,
+    settle_pending: Arc<AtomicBool>,
     ctx: egui::Context,
     snapshot: SharedTraySnapshot,
     allow_real_exit: Arc<AtomicBool>,
@@ -1350,6 +1482,9 @@ fn run_tray_thread(
     shutdown_requested: Arc<AtomicBool>,
 ) {
     if shutdown_requested.load(Ordering::Acquire) {
+        if main_thread_handle != 0 {
+            win_api::close_handle_raw(main_thread_handle);
+        }
         return;
     }
     unsafe {
@@ -1392,6 +1527,9 @@ fn run_tray_thread(
             ptr::null_mut(),
         );
         if hwnd.is_null() {
+            if main_thread_handle != 0 {
+                win_api::close_handle_raw(main_thread_handle);
+            }
             return;
         }
 
@@ -1403,6 +1541,9 @@ fn run_tray_thread(
 
         let state_box = Box::new(TrayThreadState {
             main_hwnd,
+            main_thread_handle,
+            main_window_visible,
+            settle_pending: settle_pending.clone(),
             tray_hwnd_slot: tray_hwnd_slot.clone(),
             ctx,
             snapshot,
@@ -1423,13 +1564,15 @@ fn run_tray_thread(
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             app_icon_cache: HashMap::new(),
             menu_open: false,
+            settle_steps_remaining: 0,
+            last_hidden_main_cpu_100ns: None,
         });
         let state_ptr = Box::into_raw(state_box);
         set_window_user_data(hwnd, state_ptr as isize);
 
-        tray_hwnd_slot.store(hwnd as isize, Ordering::Release);
-        if shutdown_requested.load(Ordering::Acquire) {
-            tray_hwnd_slot.store(0, Ordering::Release);
+        tray_hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
+        if shutdown_requested.load(Ordering::SeqCst) {
+            tray_hwnd_slot.store(0, Ordering::SeqCst);
             set_window_user_data(hwnd, 0);
             let _ = DestroyWindow(hwnd);
             let _ = Box::from_raw(state_ptr);
@@ -1438,6 +1581,10 @@ fn run_tray_thread(
 
         ensure_tray_icon_state(hwnd, &mut *state_ptr, true);
         let _ = SetTimer(hwnd, TRAY_WATCH_TIMER_ID, TRAY_WATCH_INTERVAL_MS, ptr::null());
+        if settle_pending.swap(false, Ordering::SeqCst) {
+            (*state_ptr).settle_steps_remaining = TRAY_SETTLE_PASSES;
+            let _ = SetTimer(hwnd, TRAY_SETTLE_TIMER_ID, TRAY_SETTLE_DELAY_MS, ptr::null());
+        }
 
         let mut msg: MsgW = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -1613,7 +1760,7 @@ mod tests {
         assert!(items.iter().any(|it| matches!(
             it,
             TrayMenuItem::Action { label, danger: true, .. }
-                if label == tr("退出程序", "Quit")
+                if label == tr("退出", "Quit")
         )));
         assert!(actions.iter().any(|(_, a)| matches!(a, TrayMenuAction::Exit)));
 
@@ -1623,7 +1770,7 @@ mod tests {
         let (items_hidden, actions_hidden) = build_tray_menu_spec(&snap, false, None);
         assert!(matches!(
             &items_hidden[0],
-            TrayMenuItem::Action { label, .. } if label == tr("打开主窗口", "Open Main Window")
+            TrayMenuItem::Action { label, .. } if label == tr("显示主窗口", "Show Main Window")
         ));
         assert!(!actions_hidden.iter().any(|(_, a)| matches!(
             a,
@@ -1649,5 +1796,25 @@ mod tests {
         assert!(should_fast_exit_from_tray(true, true));
         assert!(should_fast_exit_from_tray(false, true));
         assert!(!should_fast_exit_from_tray(true, false));
+
+        // 隐藏/最小化防空转安全阀阈值判定
+        assert!(!should_send_hidden_paint_settle(0));
+        assert!(!should_send_hidden_paint_settle(149));
+        assert!(should_send_hidden_paint_settle(150));
+        assert!(should_send_hidden_paint_settle(2000));
+
+        // 托盘尚未建完窗口（tray_hwnd == 0）时，notify_hidden_settle 必须挂起 settle_pending 防止首启竞态丢失
+        let pending = Arc::new(AtomicBool::new(false));
+        let dummy_ctrl = TrayController {
+            tray_hwnd: Arc::new(AtomicIsize::new(0)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            settle_pending: pending.clone(),
+            icon_cache_epoch: Arc::new(AtomicU64::new(0)),
+            snapshot: Arc::new(Mutex::new(Arc::new(TraySnapshot::default()))),
+            rx: mpsc::channel().1,
+            join_handle: None,
+        };
+        dummy_ctrl.notify_hidden_settle();
+        assert!(pending.load(Ordering::SeqCst));
     }
 }

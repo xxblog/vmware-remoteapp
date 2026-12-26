@@ -152,7 +152,7 @@ fn ui_all_apps_toolbar(
         let summary_badge = if i18n::is_en() {
             format!("{} apps · {} VMs", shown_count, app.store.vms.len())
         } else {
-            format!("{} 个应用 · {} 台主机", shown_count, app.store.vms.len())
+            format!("{} 个应用 · {} 台虚拟机", shown_count, app.store.vms.len())
         };
         meta_badge(ui, &summary_badge, CmdPalette::TEXT_2, CmdPalette::SURFACE);
         ui.add_space(8.0);
@@ -507,7 +507,7 @@ fn ui_single_vm_header_bar(
                     if ghost_icon_btn(
                         ui,
                         CmdIcon::Inspector,
-                        tr("显示/隐藏检视栏 (Ctrl+I)", "Toggle Inspector (Ctrl+I)"),
+                        tr("显示/隐藏右侧栏 (Ctrl+I)", "Toggle Sidebar (Ctrl+I)"),
                         true,
                         insp_active,
                     )
@@ -547,8 +547,8 @@ fn ui_single_vm_header_bar(
                     ui,
                     CmdIcon::Sync,
                     tr(
-                        "同步虚拟机已发布应用与图标 (F5)",
-                        "Sync published apps and icons from VM (F5)",
+                        "同步虚拟机内已添加应用与图标 (F5)",
+                        "Sync added apps and icons from VM (F5)",
                     ),
                     !vm_ctx.vm_busy,
                     false,
@@ -594,7 +594,7 @@ fn ui_single_vm_header_bar(
                 let cnt_badge = (app_cnt > 0).then(|| app_cnt.to_string());
                 if underline_tab(
                     ui,
-                    tr("应用启动台", "Apps"),
+                    tr("应用列表", "Apps"),
                     cnt_badge.as_deref(),
                     Some(if vm_ctx.subview == VmSubView::Apps {
                         CmdPalette::ACCENT_HOVER
@@ -951,7 +951,7 @@ fn ui_single_vm_empty_state(
             );
         } else {
             ui.label(
-                egui::RichText::new(tr("还没有添加任何应用", "No apps published yet"))
+                egui::RichText::new(tr("还没有添加任何应用", "No apps added yet"))
                     .size(15.5)
                     .strong()
                     .color(CmdPalette::TEXT_1),
@@ -959,8 +959,8 @@ fn ui_single_vm_empty_state(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "同步虚拟机内已有应用，或扫描桌面与开始菜单一键添加到启动台。",
-                    "Sync already published apps from this VM, or scan its Desktop and Start Menu to add apps.",
+                    "同步虚拟机内已有应用，或扫描桌面与开始菜单一键添加。",
+                    "Sync existing apps from this VM, or scan its Desktop and Start Menu to add apps.",
                 ))
                 .size(12.0)
                 .color(CmdPalette::TEXT_2),
@@ -968,7 +968,7 @@ fn ui_single_vm_empty_state(
             ui.add_space(16.0);
 
             let scan_lbl = tr("扫描并添加应用", "Scan & Add Apps");
-            let sync_lbl = tr("同步已有应用", "Sync Published Apps");
+            let sync_lbl = tr("同步已有应用", "Sync Existing Apps");
             // 精确测量双按钮总宽，确保中英文都能真正水平居中
             let w1 = 28.0
                 + 18.0
@@ -1098,7 +1098,7 @@ fn ui_command_search_bar(
             if ghost_icon_btn(
                 ui,
                 CmdIcon::Inspector,
-                tr("显示/隐藏检视栏 (Ctrl+I)", "Toggle Inspector (Ctrl+I)"),
+                tr("显示/隐藏右侧栏 (Ctrl+I)", "Toggle Sidebar (Ctrl+I)"),
                 true,
                 spec.inspector_active,
             )
@@ -1591,7 +1591,7 @@ fn ui_all_apps_empty_state(
             ui.label(
                 egui::RichText::new(tr(
                     "已添加虚拟机，但还没有添加任何应用",
-                    "VMs added, but no apps published yet",
+                    "VMs added, but no apps added yet",
                 ))
                 .size(15.5)
                 .strong()
@@ -1600,8 +1600,8 @@ fn ui_all_apps_empty_state(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "在左侧导航轨任选一台虚拟机，填写管理员密码后即可扫描并一键添加虚拟机内的软件。",
-                    "Select a VM from the left rail, enter its administrator password, and scan its apps to publish them.",
+                    "在左侧列表任选一台虚拟机，填写管理员密码后即可扫描并一键添加虚拟机内的软件。",
+                    "Select a VM from the left sidebar, enter its administrator password, and scan and add its apps.",
                 ))
                 .size(12.0)
                 .color(CmdPalette::TEXT_2),
