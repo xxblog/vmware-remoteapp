@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.4] - 2026-12-27
+
+### Added
+- In-app update check and hot-replace updater via WinHTTP with `SHA256SUMS.txt` verification
+- Windows PE `VS_VERSION_INFO` version metadata embedded at build time
+
+### Changed
+- Style scrollbars in dark slate to match the dark theme
+- Remove default `Administrator` username prefill when adding VMs
+- Simplify action labels (`Add`, `Select All`) and update the About subtitle
+
 ## [1.0.3] - 2026-12-26
 
 ### Changed
@@ -41,6 +52,7 @@ All notable changes to this project will be documented in this file.
 - Built-in RDP presets, DPAPI credential storage, and optional `.rdp` self-signing
 - Dark Win32 system tray, Windows startup integration, and English / Simplified Chinese UI
 
+[1.0.4]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.0...v1.0.1

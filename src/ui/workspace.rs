@@ -6,10 +6,11 @@ use crate::model::{
 use crate::ui::presets::ui_rdp_presets_card;
 use crate::ui::theme::{
     card_frame, cmd_dropdown, cmd_switch, draw_galley_centered, draw_hairline_divider, draw_icon,
-    ghost_icon_btn, hint_text, meta_badge, primary_btn, secondary_btn, segmented_control,
-    state_colors, status_pill, text_link_btn, workspace_header, CmdIcon, CmdPalette,
-    DropdownOption,
+    draw_shimmer_bar, ghost_icon_btn, hint_text, meta_badge, primary_btn, secondary_btn,
+    segmented_control, state_colors, status_pill, text_link_btn, workspace_header, CmdIcon,
+    CmdPalette, DropdownOption,
 };
+use crate::updater::{UpdateUiState, GITHUB_RELEASES_URL};
 use crate::{rdp_engine, vmware_bridge, win_api};
 use eframe::egui;
 use std::path::Path;
@@ -194,8 +195,11 @@ fn ui_manual_add_vm_card(app: &mut VmraCompanionApp, ui: &mut egui::Ui, card_inn
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut app.manual_vm.username)
-                            .hint_text(hint_text(tr("用户名", "Username")))
-                            .desired_width(140.0),
+                            .hint_text(hint_text(tr(
+                                "用户名（如 Administrator）",
+                                "Username (e.g. Administrator)",
+                            )))
+                            .desired_width(180.0),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut app.manual_vm.password)
@@ -591,9 +595,20 @@ pub fn ui_global_settings_workspace(
                         redetect_req = true;
                     }
 
-                    // 5. 极简关于 & GitHub 底栏
+                    // 5. 极简关于 & GitHub 底栏（唯一更新入口）
                     ui.add_space(12.0);
                     ui_about_card(app, ctx, ui, card_inner_w);
+                    if app.scroll_settings_to_about_frames > 0 {
+                        let bottom_anchor = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            egui::vec2(1.0, 4.0),
+                        );
+                        ui.scroll_to_rect(bottom_anchor, Some(egui::Align::BOTTOM));
+                        app.scroll_settings_to_about_frames -= 1;
+                        if app.scroll_settings_to_about_frames > 0 {
+                            ctx.request_repaint();
+                        }
+                    }
                 });
         });
 
@@ -633,10 +648,12 @@ fn ui_tray_autostart_card(
     let mut req_tray_toggle: Option<bool> = None;
     let mut req_autostart_toggle: Option<bool> = None;
     let mut req_autostart_silent_toggle: Option<bool> = None;
+    let mut req_auto_update_toggle: Option<bool> = None;
     let cur_lang = app.store.language;
     let tray_on = app.store.minimize_to_tray;
     let autostart_on = app.store.autostart_enabled;
     let autostart_silent = app.store.autostart_silent;
+    let auto_check_updates = app.store.auto_check_updates;
 
     card_frame(
         ui,
@@ -786,6 +803,42 @@ fn ui_tray_autostart_card(
                     .color(CmdPalette::TEXT_3),
                 );
             }
+
+            ui.add_space(10.0);
+            draw_hairline_divider(ui, card_inner_w);
+            ui.add_space(10.0);
+
+            // 4) 启动时自动检查更新（24h 节流，仅提示不静默下载）
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "启动时自动检查更新",
+                        "Check for Updates at Startup",
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(CmdPalette::TEXT_1),
+                )
+                .on_hover_text(tr(
+                    "正常打开主窗口时每天最多向 GitHub Releases 检查一次新版本；发现后仅在设置入口温和提示，绝不静默下载或强制更新。",
+                    "Checks GitHub Releases at most once every 24 hours when opening the main window. Notifies gently in Settings without silently downloading.",
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut sw = auto_check_updates;
+                    if cmd_switch(ui, &mut sw, CmdPalette::GREEN).clicked() {
+                        req_auto_update_toggle = Some(sw);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr(
+                    "每天最多向 GitHub 检查一次新版本，发现后仅提示，不自动下载",
+                    "Checks GitHub Releases up to once a day; notifies only, never auto-downloads",
+                ))
+                .size(11.5)
+                .color(CmdPalette::TEXT_3),
+            );
         },
     );
 
@@ -800,6 +853,9 @@ fn ui_tray_autostart_card(
     }
     if let Some(en) = req_autostart_silent_toggle {
         app.set_autostart_silent(en);
+    }
+    if let Some(en) = req_auto_update_toggle {
+        app.set_auto_check_updates(en);
     }
 }
 
@@ -1082,7 +1138,84 @@ fn ui_vmrun_path_card(
 }
 
 const GITHUB_REPO_URL: &str = "https://github.com/xxblog/vmware-remoteapp";
-const GITHUB_RELEASES_URL: &str = "https://github.com/xxblog/vmware-remoteapp/releases";
+
+fn format_update_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bytes == 0 {
+        "0 KB".to_string()
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / KB).max(1.0))
+    }
+}
+
+/// 轻量格式化 GitHub Release Markdown 更新说明（去除生硬 `###` 符号，直接平铺展示避免嵌套滚动条）
+fn render_compact_release_notes(ui: &mut egui::Ui, notes: &str) {
+    const MAX_VISIBLE_LINES: usize = 16;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let mut shown = 0usize;
+    let mut truncated = false;
+    for raw_line in notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if shown > 0 {
+                ui.add_space(4.0);
+            }
+            continue;
+        }
+        if shown >= MAX_VISIBLE_LINES {
+            truncated = true;
+            break;
+        }
+        let heading = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "));
+        if let Some(h) = heading {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(h.trim())
+                        .size(12.0)
+                        .strong()
+                        .color(CmdPalette::TEXT_1),
+                )
+                .wrap(),
+            );
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("• {}", item.trim()))
+                        .size(12.0)
+                        .color(CmdPalette::TEXT_2),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(line)
+                        .size(12.0)
+                        .color(CmdPalette::TEXT_2),
+                )
+                .wrap(),
+            );
+        }
+        shown += 1;
+    }
+    if truncated {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(tr(
+                "… 更多改动请点击右上角「网页查看 ↗」",
+                "… See full notes via \"Release Notes ↗\"",
+            ))
+            .size(11.5)
+            .color(CmdPalette::TEXT_3),
+        );
+    }
+}
 
 fn ui_about_card(
     app: &mut VmraCompanionApp,
@@ -1091,8 +1224,19 @@ fn ui_about_card(
     card_inner_w: f32,
 ) {
     let brand_tex = app.brand_icon_texture_id(ctx);
-    let mut open_url: Option<&'static str> = None;
+    let update_state = app.update_state.clone();
+    let update_busy = matches!(
+        update_state,
+        UpdateUiState::Checking
+            | UpdateUiState::Downloading { .. }
+            | UpdateUiState::Verifying { .. }
+    );
+    let mut open_url: Option<String> = None;
     let mut open_data_dir = false;
+    let mut req_check_update = false;
+    let mut req_start_download = false;
+    let mut req_cancel_download = false;
+    let mut req_skip_update = false;
 
     card_frame(
         ui,
@@ -1122,8 +1266,8 @@ fn ui_about_card(
                     });
                     ui.label(
                         egui::RichText::new(tr(
-                            "MIT 开源协议 · 虚拟机内免安装任何软件",
-                            "MIT License · No guest agent required inside VMs",
+                            "MIT 开源协议 · 轻量级 VMware 融合模式工具",
+                            "MIT License · Lightweight VMware Unity alternative",
                         ))
                         .size(11.5)
                         .color(CmdPalette::TEXT_3),
@@ -1141,18 +1285,29 @@ fn ui_about_card(
                     .on_hover_text(GITHUB_REPO_URL)
                     .clicked()
                     {
-                        open_url = Some(GITHUB_REPO_URL);
+                        open_url = Some(GITHUB_REPO_URL.to_string());
                     }
-                    if text_link_btn(
-                        ui,
-                        tr("检查更新", "Releases"),
-                        CmdPalette::TEXT_2,
-                        12.0,
-                    )
-                    .on_hover_text(GITHUB_RELEASES_URL)
-                    .clicked()
-                    {
-                        open_url = Some(GITHUB_RELEASES_URL);
+                    let check_col = if update_busy {
+                        CmdPalette::TEXT_3
+                    } else {
+                        CmdPalette::TEXT_2
+                    };
+                    let check_resp = ui
+                        .add_enabled_ui(!update_busy, |ui| {
+                            text_link_btn(
+                                ui,
+                                tr("检查更新", "Check Updates"),
+                                check_col,
+                                12.0,
+                            )
+                        })
+                        .inner
+                        .on_hover_text(tr(
+                            "从 GitHub Releases 检查最新版本并支持应用内安全校验更新",
+                            "Check GitHub Releases for a newer version with SHA-256 verified update",
+                        ));
+                    if check_resp.clicked() && !update_busy {
+                        req_check_update = true;
                     }
                     if text_link_btn(
                         ui,
@@ -1170,11 +1325,312 @@ fn ui_about_card(
                     }
                 });
             });
+
+            if !matches!(update_state, UpdateUiState::Idle) {
+                ui.add_space(10.0);
+                draw_hairline_divider(ui, card_inner_w);
+                ui.add_space(10.0);
+
+                egui::Frame::none()
+                    .fill(CmdPalette::CANVAS)
+                    .stroke(egui::Stroke::new(1.0_f32, CmdPalette::BORDER))
+                    .rounding(8.0_f32)
+                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.set_width((card_inner_w - 26.0).max(200.0));
+                        match &update_state {
+                            UpdateUiState::Idle => {}
+                            UpdateUiState::Checking => {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Spinner::new()
+                                            .size(13.0)
+                                            .color(CmdPalette::ACCENT_HOVER),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "正在向 GitHub Releases 检查最新版本...",
+                                            "Checking GitHub Releases for updates...",
+                                        ))
+                                        .size(12.0)
+                                        .color(CmdPalette::TEXT_2),
+                                    );
+                                });
+                            }
+                            UpdateUiState::UpToDate => {
+                                ui.horizontal(|ui| {
+                                    let (dr, _) = ui.allocate_exact_size(
+                                        egui::vec2(7.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dr.center(),
+                                        2.8,
+                                        CmdPalette::GREEN,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(if i18n::is_en() {
+                                            format!(
+                                                "You're up to date (v{})",
+                                                env!("CARGO_PKG_VERSION")
+                                            )
+                                        } else {
+                                            format!(
+                                                "当前已是最新版本（v{}）",
+                                                env!("CARGO_PKG_VERSION")
+                                            )
+                                        })
+                                        .size(12.0)
+                                        .color(CmdPalette::TEXT_2),
+                                    );
+                                });
+                            }
+                            UpdateUiState::Available(info) => {
+                                ui.horizontal(|ui| {
+                                    meta_badge(
+                                        ui,
+                                        &if i18n::is_en() {
+                                            format!("New v{}", info.version)
+                                        } else {
+                                            format!("新版本 v{}", info.version)
+                                        },
+                                        CmdPalette::ACCENT_HOVER,
+                                        CmdPalette::SURFACE_FOCUS,
+                                    );
+                                    if info.exe_size > 0 {
+                                        ui.label(
+                                            egui::RichText::new(format_update_bytes(info.exe_size))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(CmdPalette::TEXT_3),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 10.0;
+                                            if primary_btn(
+                                                ui,
+                                                None,
+                                                tr("立即更新", "Update Now"),
+                                                true,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                req_start_download = true;
+                                            }
+                                            if text_link_btn(
+                                                ui,
+                                                tr("忽略此版本", "Skip"),
+                                                CmdPalette::TEXT_3,
+                                                11.5,
+                                            )
+                                            .clicked()
+                                            {
+                                                req_skip_update = true;
+                                            }
+                                            if text_link_btn(
+                                                ui,
+                                                tr("网页查看 ↗", "Release Notes ↗"),
+                                                CmdPalette::TEXT_2,
+                                                11.5,
+                                            )
+                                            .on_hover_text(&info.html_url)
+                                            .clicked()
+                                            {
+                                                open_url = Some(info.html_url.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                                if !info.release_notes.is_empty() {
+                                    ui.add_space(8.0);
+                                    render_compact_release_notes(ui, &info.release_notes);
+                                }
+                            }
+                            UpdateUiState::Downloading {
+                                info,
+                                downloaded,
+                                total,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Spinner::new()
+                                            .size(13.0)
+                                            .color(CmdPalette::ACCENT_HOVER),
+                                    );
+                                    let prog_txt = if *total > 0 {
+                                        let pct = ((*downloaded as f64 / *total as f64) * 100.0)
+                                            .clamp(0.0, 100.0);
+                                        if i18n::is_en() {
+                                            format!(
+                                                "Downloading v{} · {} / {} ({:.0}%)",
+                                                info.version,
+                                                format_update_bytes(*downloaded),
+                                                format_update_bytes(*total),
+                                                pct
+                                            )
+                                        } else {
+                                            format!(
+                                                "正在下载 v{} · {} / {} ({:.0}%)",
+                                                info.version,
+                                                format_update_bytes(*downloaded),
+                                                format_update_bytes(*total),
+                                                pct
+                                            )
+                                        }
+                                    } else if i18n::is_en() {
+                                        format!(
+                                            "Downloading v{} · {}",
+                                            info.version,
+                                            format_update_bytes(*downloaded)
+                                        )
+                                    } else {
+                                        format!(
+                                            "正在下载 v{} · {}",
+                                            info.version,
+                                            format_update_bytes(*downloaded)
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(prog_txt)
+                                            .size(12.0)
+                                            .color(CmdPalette::TEXT_1),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if text_link_btn(
+                                                ui,
+                                                tr("取消", "Cancel"),
+                                                CmdPalette::TEXT_2,
+                                                11.5,
+                                            )
+                                            .clicked()
+                                            {
+                                                req_cancel_download = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(7.0);
+                                let bar_w = ui.available_width();
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(bar_w, 4.0),
+                                    egui::Sense::hover(),
+                                );
+                                if *total > 0 {
+                                    let frac = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
+                                    ui.painter().rect_filled(
+                                        bar_r,
+                                        egui::Rounding::same(2.0),
+                                        CmdPalette::BORDER,
+                                    );
+                                    if frac > 0.0 {
+                                        let fill_r = egui::Rect::from_min_size(
+                                            bar_r.min,
+                                            egui::vec2((bar_r.width() * frac).max(4.0), bar_r.height()),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill_r,
+                                            egui::Rounding::same(2.0),
+                                            CmdPalette::ACCENT,
+                                        );
+                                    }
+                                } else {
+                                    draw_shimmer_bar(ui, bar_r, true);
+                                }
+                            }
+                            UpdateUiState::Verifying { info } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Spinner::new()
+                                            .size(13.0)
+                                            .color(CmdPalette::ACCENT_HOVER),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(if i18n::is_en() {
+                                            format!(
+                                                "Verifying SHA-256 and restarting into v{}...",
+                                                info.version
+                                            )
+                                        } else {
+                                            format!(
+                                                "正在校验 SHA-256 并热更新重启至 v{}...",
+                                                info.version
+                                            )
+                                        })
+                                        .size(12.0)
+                                        .color(CmdPalette::TEXT_1),
+                                    );
+                                });
+                            }
+                            UpdateUiState::Error(msg) => {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        if text_link_btn(
+                                            ui,
+                                            tr("手动下载 ↗", "Manual Download ↗"),
+                                            CmdPalette::TEXT_2,
+                                            11.5,
+                                        )
+                                        .on_hover_text(GITHUB_RELEASES_URL)
+                                        .clicked()
+                                        {
+                                            open_url = Some(GITHUB_RELEASES_URL.to_string());
+                                        }
+                                        if text_link_btn(
+                                            ui,
+                                            tr("重试", "Retry"),
+                                            CmdPalette::ACCENT_HOVER,
+                                            11.5,
+                                        )
+                                        .clicked()
+                                        {
+                                            req_check_update = true;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(msg)
+                                                            .size(11.5)
+                                                            .color(CmdPalette::AMBER),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    });
+            }
         },
     );
 
+    if req_check_update {
+        app.check_for_updates(ctx.clone(), true);
+    } else if req_start_download {
+        app.start_update_download(ctx.clone());
+    } else if req_cancel_download {
+        app.cancel_update_download();
+    } else if req_skip_update {
+        app.skip_available_update();
+    }
+
     if let Some(url) = open_url {
-        if let Err(e) = win_api::open_external_url(url) {
+        let safe_url = if crate::updater::is_safe_github_web_url(&url) {
+            url.as_str()
+        } else {
+            GITHUB_RELEASES_URL
+        };
+        if let Err(e) = win_api::open_external_url(safe_url) {
             app.push_log(
                 LogLevel::Error,
                 if i18n::is_en() {

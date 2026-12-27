@@ -10,6 +10,7 @@ mod store;
 mod tray;
 mod tray_menu;
 mod ui;
+mod updater;
 mod vmware_bridge;
 mod win_api;
 
@@ -645,7 +646,6 @@ fn relaunch_from_stable_mirror(
 
 fn main() -> eframe::Result<()> {
     install_panic_hook();
-    store::cleanup_stale_mirror_files();
 
     if let Some(target) = parse_cli_target() {
         // 快捷方式启动器使用独立 AUMID（且不加单实例锁，支持并行秒开多个 RemoteApp）
@@ -745,6 +745,9 @@ fn main() -> eframe::Result<()> {
             }
         }
     };
+
+    // 已获取主界面单实例锁，安全清理历史 .old/.tmp 残留（含刚完成热替换接管的旧版 .old）
+    store::cleanup_stale_mirror_files();
 
     // 在创建任何窗口前声明主程序专属 AUMID，避免任务栏误借用第三方应用快捷方式的图标
     set_current_process_aumid(MAIN_AUMID);

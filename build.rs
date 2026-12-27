@@ -8,6 +8,7 @@ use std::process::Command;
 /// 2. 在 Windows 目标下生成多分辨率 `.ico` 并通过 `rc.exe` 嵌入 PE 资源节（ID = 1）。
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let out_dir = match env::var("OUT_DIR") {
         Ok(v) => PathBuf::from(v),
@@ -49,7 +50,58 @@ fn main() {
     }
 
     // 在 OUT_DIR 下使用纯 ASCII 相对文件名执行 rc.exe，避免含非 ASCII 路径导致资源编译器失败
-    let rc_content = "1 ICON \"vmra_app.ico\"\r\n2 ICON \"vmra_app_running.ico\"\r\n";
+    // 同时嵌入标准 Windows VS_VERSION_INFO 版本资源（自动同步 Cargo.toml 版本号，完善文件属性页元数据）
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let ver_major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ver_minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ver_patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let file_ver_quad = format!("{}.{}.{}.0", ver_major, ver_minor, ver_patch);
+    let rc_content = format!(
+        "1 ICON \"vmra_app.ico\"\r\n\
+         2 ICON \"vmra_app_running.ico\"\r\n\
+         \r\n\
+         1 VERSIONINFO\r\n\
+         FILEVERSION {maj},{min},{pat},0\r\n\
+         PRODUCTVERSION {maj},{min},{pat},0\r\n\
+         FILEFLAGSMASK 0x3fL\r\n\
+         FILEFLAGS 0x0L\r\n\
+         FILEOS 0x40004L\r\n\
+         FILETYPE 0x1L\r\n\
+         FILESUBTYPE 0x0L\r\n\
+         BEGIN\r\n\
+             BLOCK \"StringFileInfo\"\r\n\
+             BEGIN\r\n\
+                 BLOCK \"040904B0\"\r\n\
+                 BEGIN\r\n\
+                     VALUE \"FileDescription\", \"VMware RemoteApp Studio\\0\"\r\n\
+                     VALUE \"FileVersion\", \"{file_ver}\\0\"\r\n\
+                     VALUE \"InternalName\", \"vmware-remoteapp\\0\"\r\n\
+                     VALUE \"LegalCopyright\", \"Copyright (c) 2026 VMware RemoteApp Studio Contributors (MIT License)\\0\"\r\n\
+                     VALUE \"OriginalFilename\", \"vmware-remoteapp.exe\\0\"\r\n\
+                     VALUE \"ProductName\", \"VMware RemoteApp Studio\\0\"\r\n\
+                     VALUE \"ProductVersion\", \"{prod_ver}\\0\"\r\n\
+                 END\r\n\
+             END\r\n\
+             BLOCK \"VarFileInfo\"\r\n\
+             BEGIN\r\n\
+                 VALUE \"Translation\", 0x0409, 1200\r\n\
+             END\r\n\
+         END\r\n",
+        maj = ver_major,
+        min = ver_minor,
+        pat = ver_patch,
+        file_ver = file_ver_quad,
+        prod_ver = pkg_ver,
+    );
     if let Err(e) = fs::write(&rc_path, rc_content) {
         println!("cargo:warning=写入资源脚本 .rc 失败: {}", e);
         return;

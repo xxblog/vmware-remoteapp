@@ -344,7 +344,7 @@ pub fn batch_action_bar(
                 let toggle_lbl = if all_selected {
                     tr("取消全选", "Deselect All")
                 } else {
-                    tr("全选当前", "Select All")
+                    tr("全选", "Select All")
                 };
                 if secondary_btn(ui, None, toggle_lbl, total_cnt > 0, false).clicked() {
                     out.toggle_select_all = true;

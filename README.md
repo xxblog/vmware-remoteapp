@@ -24,7 +24,7 @@ Run Windows applications from VMware Workstation / Player VMs as standalone wind
 
 VMware RemoteApp Studio lets you run software installed inside local VMware Windows virtual machines directly on your Windows 10/11 host desktop. Instead of switching into a full VM console window, each published app opens as a native-looking window on your host taskbar with clipboard sharing, HiDPI scaling, and multi-monitor support.
 
-It is distributed as a single portable ~2.6 MB Rust executable and communicates exclusively over VMware's built-in VMware Tools (`vmrun`) channel — nothing is installed inside the guest VM.
+It is distributed as a single portable ~2.7 MB Rust executable and communicates exclusively over VMware's built-in VMware Tools (`vmrun`) channel — nothing is installed inside the guest VM.
 
 > 简体中文用户请阅读 [README_ZH.md](README_ZH.md)（支持 Windows 宿主机 + VMware 虚拟机软件无缝独立窗口、融合模式替代、桌面快捷方式自动后台开机与空闲自动挂起）。
 
@@ -46,6 +46,7 @@ It is distributed as a single portable ~2.6 MB Rust executable and communicates 
 - **Per-VM idle auto-suspend / shutdown** — Optional per-VM idle timer (1–240 min, off by default) that suspends or shuts down idle VMs automatically once all RemoteApp windows, synced guest tray apps, and foreground VMware console tabs are closed. Includes a live countdown and one-click Snooze in the sidebar.
 - **7-point health check & auto-fix** — Verifies guest edition, UAC elevation, RDP status, listening port, `TermService`, `TSAppAllowList`, and inbound firewall rules, with one-click remediation.
 - **Tunable RDP presets & live i18n** — Includes 4 built-in presets (Standard, HiDPI (2K/4K), Shared Drives & Devices, Lightweight (Win7)) and instant English / Simplified Chinese switching without restarting.
+- **In-app verified updates** — Optional 24-hour startup update check and manual check in Settings → About, downloading directly from GitHub Releases with mandatory `SHA256SUMS.txt` verification and hot-replace restart.
 
 ## Comparison
 
@@ -83,7 +84,7 @@ It is distributed as a single portable ~2.6 MB Rust executable and communicates 
 
 ## Security & Uninstall
 
-- **Reproducible CI builds** — Release binaries are compiled directly from this repository by [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) with `SHA256SUMS.txt`. No telemetry or external network requests.
+- **Reproducible CI builds** — Release binaries are compiled directly from this repository by [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) with `SHA256SUMS.txt`. No telemetry; the only external network access is optional GitHub Releases update checks (toggleable in Settings), and in-app updates verify `SHA256SUMS.txt` before replacing the binary.
 - **Encrypted local credentials** — Passwords are encrypted per Windows user via DPAPI (`CryptProtectData`) on disk and passed to `mstsc.exe` via Win32 `CredWriteW`, never through command-line arguments.
 - **Minimal guest changes** — Auto-Fix only configures three built-in Windows settings: enabling RDP (`fDenyTSConnections=0`), initializing `TSAppAllowList`, and adding a firewall rule for your RDP port.
 - **Clean removal** — Disable Windows startup in Settings (if enabled), exit the app, and delete `vmware-remoteapp.exe` along with `%APPDATA%\VMware-RemoteApp-Studio`.

@@ -100,12 +100,19 @@ fn normalize_path_cmp_key(p: &Path) -> String {
     stripped.replace('/', "\\").to_ascii_lowercase()
 }
 
-fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let core = raw.trim().trim_start_matches('v').split(['-', '+']).next()?;
+pub(crate) fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let core = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
@@ -183,28 +190,39 @@ fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// 清理固定镜像目录下不再被占用的 `.old` / `.tmp` 残留文件
-fn cleanup_stale_mirror_files_in(bin_dir: &Path) {
+const STALE_TMP_MIN_AGE_SECS: u64 = 10 * 60;
+
+/// 清理固定镜像目录下不再被占用的 `.old` / `.tmp` 残留文件。
+/// `clean_recent_tmp=false` 时仅清理 `.old` 及 10 分钟前的陈旧 `.tmp`，防止并发进程误删正在下载中的更新包。
+fn cleanup_stale_mirror_files_in(bin_dir: &Path, clean_recent_tmp: bool) {
     let Ok(entries) = fs::read_dir(bin_dir) else {
         return;
     };
+    let now_secs = now_unix_secs();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let lower = name.to_string_lossy().to_ascii_lowercase();
-        if lower.ends_with(".old") || lower.ends_with(".tmp") {
-            let _ = fs::remove_file(entry.path());
+        let path = entry.path();
+        if lower.ends_with(".old") {
+            let _ = fs::remove_file(&path);
+        } else if lower.ends_with(".tmp") {
+            let is_stale = clean_recent_tmp
+                || now_secs.saturating_sub(file_mtime_secs(&path)) >= STALE_TMP_MIN_AGE_SECS;
+            if is_stale {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 }
 
 pub fn cleanup_stale_mirror_files() {
-    cleanup_stale_mirror_files_in(&stable_bin_dir_from(root_dir_cached()));
+    cleanup_stale_mirror_files_in(&stable_bin_dir_from(root_dir_cached()), true);
 }
 
 /// Windows 无锁热替换正在运行的 `.exe`：
 /// 1. 先复制到同目录 `.tmp`；
 /// 2. 尝试原子替换目标；若目标正被旧进程占用，则利用 Windows 允许重命名运行中可执行文件的特性，
-///    将旧目标移至 `.old` 后再把 `.tmp` 原子上位，彻底避免“文件正在被使用”失败。
+///    将旧目标移至 `.old` 后再把 `.tmp` 原子上位（带短退避重试，失败自动回滚 `.old` 防止原镜像丢失）。
 fn hot_replace_executable(src_exe: &Path, dst_exe: &Path) -> Result<(), String> {
     ensure_parent_dir(dst_exe);
     let bin_dir = dst_exe
@@ -212,26 +230,56 @@ fn hot_replace_executable(src_exe: &Path, dst_exe: &Path) -> Result<(), String> 
         .ok_or_else(|| "Invalid mirror directory".to_string())?;
     let stamp = &uuid::Uuid::new_v4().to_string()[..8];
     let tmp_path = bin_dir.join(format!("vmware-remoteapp.{}.tmp", stamp));
-    fs::copy(src_exe, &tmp_path).map_err(|e| format!("复制镜像临时文件失败: {}", e))?;
+    fs::copy(src_exe, &tmp_path).map_err(|e| {
+        format!(
+            "{}: {}",
+            tr("复制镜像临时文件失败", "Failed to stage update binary"),
+            e
+        )
+    })?;
 
     if win_api::atomic_replace_file(&tmp_path, dst_exe).is_ok() {
         return Ok(());
     }
 
     // 目标文件被旧进程占用：先将旧目标改名让位（Windows 允许同卷重命名运行中的 exe）
+    let mut moved_old: Option<PathBuf> = None;
     if dst_exe.exists() {
         let old_path = bin_dir.join(format!("vmware-remoteapp.{}.old", stamp));
         if let Err(e) = fs::rename(dst_exe, &old_path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("无法为新版让位旧镜像: {}", e));
+            return Err(format!(
+                "{}: {}",
+                tr("无法为新版让位旧镜像", "Failed to rotate running binary"),
+                e
+            ));
+        }
+        moved_old = Some(old_path);
+    }
+
+    // 针对杀毒软件瞬时扫盘锁定增加短退避重试；若仍失败则立刻将旧版回滚归位
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, dst_exe) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));
+                }
+            }
         }
     }
 
-    if let Err(e) = fs::rename(&tmp_path, dst_exe) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入新版镜像失败: {}", e));
+    if let Some(old_path) = moved_old {
+        let _ = fs::rename(&old_path, dst_exe);
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "{}: {}",
+        tr("写入新版镜像失败", "Failed to install updated binary"),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 fn sync_mirror_with_paths(
@@ -240,7 +288,7 @@ fn sync_mirror_with_paths(
     cur_ver_str: &str,
 ) -> MirrorSyncOutcome {
     let bin_dir = stable_bin_dir_from(root_dir);
-    cleanup_stale_mirror_files_in(&bin_dir);
+    cleanup_stale_mirror_files_in(&bin_dir, false);
     let mirror_exe = bin_dir.join("vmware-remoteapp.exe");
     let meta_path = bin_dir.join("mirror.meta");
 
@@ -280,6 +328,49 @@ fn sync_mirror_with_paths(
         },
         MirrorDecision::KeepNewerMirror => MirrorSyncOutcome::DelegateToNewerMirror(mirror_exe),
     }
+}
+
+/// 将已通过 SHA-256 校验的新版 `.exe` 原地热替换到固定启动副本并刷新元数据，返回可供重启拉起的路径。
+/// 无论成功与否都会尽力清理暂存文件 `downloaded_tmp`。
+pub fn install_downloaded_update_exe(
+    downloaded_tmp: &Path,
+    new_version: &str,
+) -> Result<PathBuf, String> {
+    install_downloaded_update_with_root(downloaded_tmp, root_dir_cached(), new_version)
+}
+
+fn install_downloaded_update_with_root(
+    downloaded_tmp: &Path,
+    root_dir: &Path,
+    new_version: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    let is_pe = fs::File::open(downloaded_tmp)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == [0x4D, 0x5A];
+    if !is_pe {
+        let _ = fs::remove_file(downloaded_tmp);
+        return Err(tr(
+            "待安装文件不是有效的 Windows 可执行程序，已中止替换",
+            "Update file is not a valid Windows executable; install aborted",
+        )
+        .into());
+    }
+    let bin_dir = stable_bin_dir_from(root_dir);
+    let mirror_exe = bin_dir.join("vmware-remoteapp.exe");
+    let meta_path = bin_dir.join("mirror.meta");
+    let res = hot_replace_executable(downloaded_tmp, &mirror_exe);
+    let _ = fs::remove_file(downloaded_tmp);
+    res?;
+    write_mirror_meta(&meta_path, new_version, file_mtime_secs(&mirror_exe));
+    Ok(mirror_exe)
+}
+
+/// 返回自动更新流式下载的暂存目录（位于固定镜像目录同盘符，便于快速热替换与下次启动自动清理残留）
+pub fn update_staging_dir() -> PathBuf {
+    stable_bin_dir_from(root_dir_cached())
 }
 
 /// 同步当前可执行文件到固定稳定目录（`%APPDATA%\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe`）
@@ -1026,6 +1117,38 @@ mod tests {
             b"VMRA_BIN_V2_PAYLOAD_NEW",
             "旧版本绝不得覆盖固定副本中的高版本"
         );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_install_downloaded_update_hot_replaces_and_updates_meta() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("vmra_update_install_test_{}", uuid::Uuid::new_v4()));
+        let bin_dir = stable_bin_dir_from(&tmp_root);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let mirror_exe = bin_dir.join("vmware-remoteapp.exe");
+        let meta_path = bin_dir.join("mirror.meta");
+        fs::write(&mirror_exe, b"MZ_OLD_V1_0_3").unwrap();
+        write_mirror_meta(&meta_path, "1.0.3", 1000);
+
+        // 1. 拒绝非 PE (无 MZ 魔数) 文件，自动清理暂存文件且绝不破坏现有镜像
+        let bad_tmp = bin_dir.join("bad.update.tmp");
+        fs::write(&bad_tmp, b"NOT_AN_EXE").unwrap();
+        assert!(install_downloaded_update_with_root(&bad_tmp, &tmp_root, "1.0.4").is_err());
+        assert!(!bad_tmp.exists(), "非法暂存文件应被立即清理");
+        assert_eq!(fs::read(&mirror_exe).unwrap(), b"MZ_OLD_V1_0_3");
+
+        // 2. 合法 PE 文件原地热替换成功、更新 mirror.meta、清理暂存文件
+        let good_tmp = bin_dir.join("good.update.tmp");
+        fs::write(&good_tmp, b"MZ_NEW_V1_0_4_BINARY").unwrap();
+        let installed = install_downloaded_update_with_root(&good_tmp, &tmp_root, "1.0.4")
+            .expect("合法更新包应成功热替换");
+        assert_eq!(installed, mirror_exe);
+        assert!(!good_tmp.exists(), "暂存文件安装后应被清理");
+        assert_eq!(fs::read(&mirror_exe).unwrap(), b"MZ_NEW_V1_0_4_BINARY");
+        let meta = read_mirror_meta(&meta_path).expect("mirror.meta 应已写入新版本");
+        assert_eq!(meta.version, (1, 0, 4));
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

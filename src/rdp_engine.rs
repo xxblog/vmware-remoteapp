@@ -968,8 +968,10 @@ mod tests {
 
         let mut vm = VmRecord::from_vmx("W".into(), r"D:\w.vmx".into(), "Win10".into());
         let mut preset = builtin_presets_ref()[0].clone();
-        assert!(!should_inject_rdp_credential("10.0.0.1", &vm, &preset)); // 空密码跳过
+        assert!(!should_inject_rdp_credential("10.0.0.1", &vm, &preset)); // 空用户名与空密码跳过
         vm.password = "pw".into();
+        assert!(!should_inject_rdp_credential("10.0.0.1", &vm, &preset)); // 仅密码无用户名也跳过
+        vm.username = "Admin".into();
         assert!(should_inject_rdp_credential("10.0.0.1", &vm, &preset));
         preset.prompt_cred = true;
         assert!(!should_inject_rdp_credential("10.0.0.1", &vm, &preset));

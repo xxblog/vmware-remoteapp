@@ -400,7 +400,23 @@ fn ui_vm_settings_form_grid(
             ui.label(
                 egui::RichText::new(tr("管理员用户", "Admin User")).color(CmdPalette::TEXT_2),
             );
-            ui.add(egui::TextEdit::singleline(&mut draft.username).desired_width(220.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.username)
+                        .hint_text(hint_text(tr(
+                            "例如：Administrator",
+                            "e.g. Administrator",
+                        )))
+                        .desired_width(220.0),
+                );
+                if draft.username.trim().is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("必填", "Required"))
+                            .size(11.5)
+                            .color(CmdPalette::AMBER),
+                    );
+                }
+            });
             ui.end_row();
 
             ui.label(

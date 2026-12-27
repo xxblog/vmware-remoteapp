@@ -191,5 +191,13 @@ pub fn apply_command_theme(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(11.0, 5.5);
     style.spacing.scroll.bar_width = 5.0;
     style.spacing.scroll.floating = true;
+    style.spacing.scroll.floating_width = 3.0;
+    // 压低滚动条滑块与底槽不透明度，使其在所有深色面板上呈现柔和暗钢灰，消除默认刺眼白条
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.dormant_handle_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.15;
+    style.spacing.scroll.interact_background_opacity = 0.35;
+    style.spacing.scroll.active_handle_opacity = 0.18;
+    style.spacing.scroll.interact_handle_opacity = 0.36;
     ctx.set_style(style);
 }

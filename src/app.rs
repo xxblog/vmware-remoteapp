@@ -11,6 +11,7 @@ use crate::ui::theme::{
     apply_command_theme, attach_command_window_cloak, extract_win32_hwnd, load_png_texture,
     CmdPalette, LOG_DRAWER_DEFAULT_HEIGHT,
 };
+use crate::updater::{self, ReleaseUpdateInfo, UpdateCheckOutcome, UpdateUiState};
 use crate::vmware_bridge::{
     normalize_vmx_key, PublishBatchOutcome, ScannedVm, VmPowerAction,
 };
@@ -217,7 +218,7 @@ impl Default for ManualVmForm {
             name: String::new(),
             vmx_path: String::new(),
             os_label: "Win10".into(),
-            username: "Administrator".into(),
+            username: String::new(),
             password: String::new(),
         }
     }
@@ -227,6 +228,7 @@ impl ManualVmForm {
     pub fn reset_after_add(&mut self) {
         self.name.clear();
         self.vmx_path.clear();
+        self.username.clear();
         self.password.clear();
     }
 }
@@ -538,6 +540,29 @@ enum WorkerMsg {
     },
     ShortcutsMigrated(usize),
     IdleEvent(IdleMonitorEvent),
+    UpdateChecked {
+        manual: bool,
+        res: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        gen: u64,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateDownloadVerifying {
+        gen: u64,
+    },
+    UpdateInstalled {
+        gen: u64,
+        version: String,
+        relaunch_exe: PathBuf,
+    },
+    UpdateDownloadFailed {
+        gen: u64,
+        info: ReleaseUpdateInfo,
+        cancelled: bool,
+        err: String,
+    },
 }
 
 enum LaunchKind {
@@ -575,6 +600,10 @@ pub struct VmraCompanionApp {
     pub vmrun_editing_path: bool,
     pub focus_search_next: bool,
     brand_icon_tex: Option<egui::TextureHandle>,
+    pub update_state: UpdateUiState,
+    pub scroll_settings_to_about_frames: u8,
+    update_cancel: Arc<AtomicBool>,
+    update_download_gen: u64,
 
     pub confirm_dialog: Option<ConfirmAction>,
     pub edit_app_modal: Option<EditAppModal>,
@@ -754,6 +783,9 @@ fn build_lightweight_launch_store(store: &AppStore, vm: &VmRecord) -> AppStore {
         minimize_to_tray: store.minimize_to_tray,
         autostart_enabled: store.autostart_enabled,
         autostart_silent: store.autostart_silent,
+        auto_check_updates: store.auto_check_updates,
+        last_update_check_ts: store.last_update_check_ts,
+        skipped_update_version: store.skipped_update_version.clone(),
     }
 }
 
@@ -911,6 +943,10 @@ impl VmraCompanionApp {
             vmrun_editing_path: false,
             focus_search_next: false,
             brand_icon_tex: None,
+            update_state: UpdateUiState::Idle,
+            scroll_settings_to_about_frames: 0,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_download_gen: 0,
             confirm_dialog: None,
             edit_app_modal: None,
             edit_vm_badge_modal: None,
@@ -975,6 +1011,14 @@ impl VmraCompanionApp {
         }
         app.sync_idle_monitor_snapshot();
         app.scan_local_vms(cc.egui_ctx.clone(), start_hidden);
+        if updater::should_auto_check_now(
+            app.store.auto_check_updates,
+            start_hidden,
+            app.store.last_update_check_ts,
+            now_unix_secs(),
+        ) {
+            app.check_for_updates(cc.egui_ctx.clone(), false);
+        }
         if start_hidden {
             trim_process_working_set();
         }
@@ -1641,6 +1685,197 @@ impl VmraCompanionApp {
         }
     }
 
+    /// 立即生效并持久化「启动时自动检查更新」设置
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.store.auto_check_updates = enabled;
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Info,
+                if enabled {
+                    tr(
+                        "已开启启动时自动检查更新（每 24 小时最多检查一次，仅提示不自动下载）",
+                        "Startup update checks enabled (at most once every 24h, notify only)",
+                    )
+                } else {
+                    tr(
+                        "已关闭启动时自动检查更新（仍可在关于页随时手动检查）",
+                        "Startup update checks disabled (you can still check manually in About)",
+                    )
+                },
+            );
+        }
+    }
+
+    /// 当前是否存在待用户处理的新版本提示（用于侧边栏「设置」红/蓝点提示）
+    pub fn has_unskipped_update(&self) -> Option<&ReleaseUpdateInfo> {
+        match &self.update_state {
+            UpdateUiState::Available(info)
+            | UpdateUiState::Downloading { info, .. }
+            | UpdateUiState::Verifying { info } => Some(info),
+            _ => None,
+        }
+    }
+
+    /// 发起 GitHub Releases 版本检查（`manual=false` 为启动静默检查，失败或已忽略不打扰）
+    pub fn check_for_updates(&mut self, ctx: egui::Context, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        if manual {
+            self.push_log(
+                LogLevel::Info,
+                tr(
+                    "正在向 GitHub Releases 检查最新版本...",
+                    "Checking GitHub Releases for updates...",
+                ),
+            );
+        }
+        self.spawn_worker(ctx, move |tx, _| {
+            let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(WorkerMsg::UpdateChecked { manual, res });
+        });
+    }
+
+    /// 开始下载并校验可用新版本（完成后自动热替换固定启动副本并平滑重启）
+    pub fn start_update_download(&mut self, ctx: egui::Context) {
+        let info = match &self.update_state {
+            UpdateUiState::Available(info) => info.clone(),
+            _ => return,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = cancel.clone();
+        self.update_download_gen = self.update_download_gen.wrapping_add(1);
+        let gen = self.update_download_gen;
+        self.update_state = UpdateUiState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: info.exe_size,
+        };
+        self.push_log(
+            LogLevel::Info,
+            if i18n::is_en() {
+                format!("Downloading update v{}...", info.version)
+            } else {
+                format!("正在下载更新 v{}...", info.version)
+            },
+        );
+
+        let tx = self.tx.clone();
+        let visible = self.main_window_visible.clone();
+        let main_hwnd = self.main_hwnd;
+        thread::spawn(move || {
+            let staging_dir = store::update_staging_dir();
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let vis_prog = visible.clone();
+            let tx_ver = tx.clone();
+            let ctx_ver = ctx.clone();
+            let vis_ver = visible.clone();
+
+            let dl_res = updater::download_and_verify_update(
+                &info,
+                &staging_dir,
+                &cancel,
+                move |downloaded, total| {
+                    let _ = tx_prog.send(WorkerMsg::UpdateDownloadProgress {
+                        gen,
+                        downloaded,
+                        total,
+                    });
+                    win_api::request_repaint_if_visible(&ctx_prog, &vis_prog, main_hwnd);
+                },
+                move || {
+                    let _ = tx_ver.send(WorkerMsg::UpdateDownloadVerifying { gen });
+                    win_api::wake_ui_for_state_event(&ctx_ver, &vis_ver, main_hwnd);
+                },
+            );
+
+            match dl_res {
+                Ok(tmp_exe) => {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = std::fs::remove_file(&tmp_exe);
+                        let _ = tx.send(WorkerMsg::UpdateDownloadFailed {
+                            gen,
+                            info,
+                            cancelled: true,
+                            err: String::new(),
+                        });
+                    } else {
+                        match store::install_downloaded_update_exe(&tmp_exe, &info.version) {
+                            Ok(relaunch_exe) => {
+                                let _ = tx.send(WorkerMsg::UpdateInstalled {
+                                    gen,
+                                    version: info.version.clone(),
+                                    relaunch_exe,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerMsg::UpdateDownloadFailed {
+                                    gen,
+                                    info,
+                                    cancelled: false,
+                                    err,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let cancelled = cancel.load(Ordering::Acquire);
+                    let _ = tx.send(WorkerMsg::UpdateDownloadFailed {
+                        gen,
+                        info,
+                        cancelled,
+                        err,
+                    });
+                }
+            }
+            win_api::wake_ui_for_state_event(&ctx, &visible, main_hwnd);
+        });
+    }
+
+    /// 取消正在进行的更新下载，立即恢复为可用更新态
+    pub fn cancel_update_download(&mut self) {
+        self.update_cancel.store(true, Ordering::Release);
+        if let UpdateUiState::Downloading { info, .. } = &self.update_state {
+            let info = info.clone();
+            self.update_download_gen = self.update_download_gen.wrapping_add(1);
+            self.update_state = UpdateUiState::Available(info);
+            self.push_log(
+                LogLevel::Info,
+                tr("已取消下载更新", "Update download cancelled"),
+            );
+        }
+    }
+
+    /// 忽略当前提示的新版本（启动自动检查不再提示该版本，手动检查仍可查看）
+    pub fn skip_available_update(&mut self) {
+        if let UpdateUiState::Available(info) = &self.update_state {
+            let ver = info.version.clone();
+            self.store.skipped_update_version = ver.clone();
+            self.update_state = UpdateUiState::Idle;
+            if self.save_store_checked() {
+                self.push_log(
+                    LogLevel::Info,
+                    if i18n::is_en() {
+                        format!(
+                            "Skipped v{} (manual update checks will still show it)",
+                            ver
+                        )
+                    } else {
+                        format!("已忽略版本 v{}（手动检查更新时仍可随时安装）", ver)
+                    },
+                );
+            }
+        }
+    }
+
     /// 将主窗口优雅收进系统托盘并回收闲置内存（同步通知 Win32 与 winit 隐藏状态，避免状态脱节）
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.ensure_tray_active(ctx);
@@ -1700,6 +1935,14 @@ impl VmraCompanionApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if self.last_scan_instant.elapsed() > Duration::from_secs(10) {
                         self.scan_local_vms(ctx.clone(), true);
+                    }
+                    if updater::should_auto_check_now(
+                        self.store.auto_check_updates,
+                        false,
+                        self.store.last_update_check_ts,
+                        now_unix_secs(),
+                    ) {
+                        self.check_for_updates(ctx.clone(), false);
                     }
                 }
                 TrayEvent::PowerDone {
@@ -1893,13 +2136,40 @@ impl VmraCompanionApp {
     }
 
     fn require_password_or_redirect(&mut self, vm: &VmRecord, action_desc: &str) -> bool {
-        if vm.password.is_empty() {
+        let missing_user = vm.username.trim().is_empty();
+        let missing_pass = vm.password.is_empty();
+        if missing_user || missing_pass {
             self.active_tab = ActiveTab::Vm(vm.id.clone());
             self.set_subview(&vm.id, VmSubView::Settings);
             self.push_log(
                 LogLevel::Warn,
                 if i18n::is_en() {
-                    format!("Enter the administrator password for '{}' before {}", vm.name, action_desc)
+                    if missing_user && missing_pass {
+                        format!(
+                            "Enter the administrator username and password for '{}' before {}",
+                            vm.name, action_desc
+                        )
+                    } else if missing_user {
+                        format!(
+                            "Enter the administrator username for '{}' before {}",
+                            vm.name, action_desc
+                        )
+                    } else {
+                        format!(
+                            "Enter the administrator password for '{}' before {}",
+                            vm.name, action_desc
+                        )
+                    }
+                } else if missing_user && missing_pass {
+                    format!(
+                        "请先填写「{}」的管理员用户名和密码后再{}",
+                        vm.name, action_desc
+                    )
+                } else if missing_user {
+                    format!(
+                        "请先填写「{}」的管理员用户名后再{}",
+                        vm.name, action_desc
+                    )
                 } else {
                     format!("请先填写「{}」的管理员密码后再{}", vm.name, action_desc)
                 },
@@ -2938,6 +3208,169 @@ impl VmraCompanionApp {
                         }
                     }
                 }
+                WorkerMsg::UpdateChecked { manual, res } => match res {
+                    Ok(UpdateCheckOutcome::UpToDate) => {
+                        self.store.last_update_check_ts = now_unix_secs();
+                        let _ = store::save_store(&self.store);
+                        if matches!(self.update_state, UpdateUiState::Checking) {
+                            self.update_state = if manual {
+                                UpdateUiState::UpToDate
+                            } else {
+                                UpdateUiState::Idle
+                            };
+                        }
+                        if manual {
+                            self.push_log(
+                                LogLevel::Success,
+                                if i18n::is_en() {
+                                    format!(
+                                        "You are already on the latest version (v{})",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!(
+                                        "当前已是最新版本（v{}）",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                },
+                            );
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        self.store.last_update_check_ts = now_unix_secs();
+                        let _ = store::save_store(&self.store);
+                        let is_skipped = !manual
+                            && !self.store.skipped_update_version.is_empty()
+                            && self.store.skipped_update_version == info.version;
+                        if is_skipped {
+                            if matches!(self.update_state, UpdateUiState::Checking) {
+                                self.update_state = UpdateUiState::Idle;
+                            }
+                        } else {
+                            let ver = info.version.clone();
+                            self.update_state = UpdateUiState::Available(info);
+                            if manual {
+                                self.push_log(
+                                    LogLevel::Success,
+                                    if i18n::is_en() {
+                                        format!("New version available: v{}", ver)
+                                    } else {
+                                        format!("发现新版本 v{}，可在关于页一键更新", ver)
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.update_state = UpdateUiState::Error(err.clone());
+                            self.push_log(
+                                LogLevel::Warn,
+                                if i18n::is_en() {
+                                    format!("Update check failed: {}", err)
+                                } else {
+                                    format!("检查更新失败：{}", err)
+                                },
+                            );
+                        } else if matches!(self.update_state, UpdateUiState::Checking) {
+                            self.update_state = UpdateUiState::Idle;
+                        }
+                    }
+                },
+                WorkerMsg::UpdateDownloadProgress {
+                    gen,
+                    downloaded,
+                    total,
+                } => {
+                    if gen == self.update_download_gen {
+                        if let UpdateUiState::Downloading {
+                            downloaded: ref mut d,
+                            total: ref mut t,
+                            ..
+                        } = self.update_state
+                        {
+                            *d = downloaded;
+                            if total > 0 {
+                                *t = total;
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::UpdateDownloadVerifying { gen } => {
+                    if gen == self.update_download_gen {
+                        if let UpdateUiState::Downloading { info, .. } =
+                            std::mem::take(&mut self.update_state)
+                        {
+                            self.update_state = UpdateUiState::Verifying { info };
+                        }
+                    }
+                }
+                WorkerMsg::UpdateInstalled {
+                    gen,
+                    version,
+                    relaunch_exe,
+                } => {
+                    if gen != self.update_download_gen {
+                        continue;
+                    }
+                    if !self.store.skipped_update_version.is_empty() {
+                        self.store.skipped_update_version.clear();
+                        let _ = store::save_store(&self.store);
+                    }
+                    store::flush_pending_store_io();
+                    match std::process::Command::new(&relaunch_exe)
+                        .args(["--no-reexec", "--replace-running"])
+                        .spawn()
+                    {
+                        Ok(_) => {
+                            self.allow_real_exit.store(true, Ordering::SeqCst);
+                            self.idle_monitor.request_stop();
+                            self.idle_monitor.set_tray_snapshot(None);
+                            if let Some(mut tray) = self.tray.take() {
+                                tray.shutdown();
+                            }
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            let msg = if i18n::is_en() {
+                                format!(
+                                    "Updated to v{}, but auto-restart failed ({}). Please reopen the app manually.",
+                                    version, e
+                                )
+                            } else {
+                                format!(
+                                    "已成功写入 v{}，但自动重启失败（{}），请手动重新打开软件",
+                                    version, e
+                                )
+                            };
+                            self.update_state = UpdateUiState::Error(msg.clone());
+                            self.push_log(LogLevel::Error, msg);
+                        }
+                    }
+                }
+                WorkerMsg::UpdateDownloadFailed {
+                    gen,
+                    info,
+                    cancelled,
+                    err,
+                } => {
+                    if gen != self.update_download_gen {
+                        continue;
+                    }
+                    if cancelled {
+                        self.update_state = UpdateUiState::Available(info);
+                    } else {
+                        self.update_state = UpdateUiState::Error(err.clone());
+                        self.push_log(
+                            LogLevel::Error,
+                            if i18n::is_en() {
+                                format!("Update failed: {}", err)
+                            } else {
+                                format!("更新失败：{}", err)
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -3221,6 +3654,14 @@ impl eframe::App for VmraCompanionApp {
                 self.hidden_in_tray = false;
                 self.main_window_visible.store(true, Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                if updater::should_auto_check_now(
+                    self.store.auto_check_updates,
+                    false,
+                    self.store.last_update_check_ts,
+                    now_unix_secs(),
+                ) {
+                    self.check_for_updates(ctx.clone(), false);
+                }
             }
             if (self.hidden_in_tray && !hwnd_visible) || hwnd_iconic {
                 // 主窗口隐藏在托盘或最小化到任务栏时零绘制早退，绝不请求下一帧重绘，

@@ -201,7 +201,7 @@ fn collect_rail_vm_rows(app: &mut VmraCompanionApp, ctx: &egui::Context) -> Vec<
                 ip: v.last_ip.clone(),
                 vmx_path: v.vmx_path.clone(),
                 app_cnt: v.published_apps.len(),
-                no_pwd: v.password.is_empty(),
+                no_pwd: v.username.trim().is_empty() || v.password.is_empty(),
                 state,
                 st_fg,
                 vm_busy: app.is_vm_busy(&v.id),
@@ -230,7 +230,7 @@ fn format_vm_rail_tooltip(
             state.label(),
             if ip.is_empty() { "N/A" } else { ip },
             app_cnt,
-            if no_pwd { " · Password not set" } else { "" },
+            if no_pwd { " · Login not set" } else { "" },
             vmx_path
         )
     } else {
@@ -241,7 +241,7 @@ fn format_vm_rail_tooltip(
             state.label(),
             if ip.is_empty() { "未获取" } else { ip },
             app_cnt,
-            if no_pwd { " · 尚未设置密码" } else { "" },
+            if no_pwd { " · 尚未填写账号密码" } else { "" },
             vmx_path
         )
     }
@@ -249,7 +249,7 @@ fn format_vm_rail_tooltip(
 
 fn format_wide_vm_subtitle(os: &str, ip: &str, state: VmRunState, no_pwd: bool) -> String {
     if no_pwd {
-        format!("{} · {}", os, tr("待设密码", "No password"))
+        format!("{} · {}", os, tr("待填账号密码", "Login needed"))
     } else if !ip.is_empty() && state.is_running() {
         ip.to_string()
     } else {
@@ -427,6 +427,7 @@ fn ui_rail_footer(
     sep_w: f32,
     action: &mut Option<RailAction>,
 ) {
+    let update_ver = app.has_unskipped_update().map(|u| u.version.clone());
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
         if expanded {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -443,16 +444,27 @@ fn ui_rail_footer(
             {
                 *action = Some(RailAction::ToggleRail);
             }
-            if draw_wide_rail_entry(
+            let settings_resp = draw_wide_rail_entry(
                 ui,
                 CmdIcon::Settings,
                 tr("设置", "Settings"),
                 None,
                 app.active_tab == ActiveTab::Settings,
                 CmdPalette::TEXT_2,
-            )
-            .clicked()
-            {
+            );
+            if let Some(ref ver) = update_ver {
+                let dot_c = egui::pos2(settings_resp.rect.max.x - 13.0, settings_resp.rect.center().y);
+                ui.painter()
+                    .circle_filled(dot_c, 3.5, CmdPalette::ACCENT_HOVER);
+                let tip = if i18n::is_en() {
+                    format!("Settings · Update v{} available", ver)
+                } else {
+                    format!("设置 · 发现新版本 v{}", ver)
+                };
+                if settings_resp.on_hover_text(tip).clicked() {
+                    *action = Some(RailAction::OpenSettings);
+                }
+            } else if settings_resp.clicked() {
                 *action = Some(RailAction::OpenSettings);
             }
             if draw_wide_rail_entry(
@@ -484,7 +496,7 @@ fn ui_rail_footer(
                 *action = Some(RailAction::ToggleRail);
             }
             let settings_active = app.active_tab == ActiveTab::Settings;
-            if draw_narrow_rail_icon(
+            let settings_resp = draw_narrow_rail_icon(
                 ui,
                 CmdIcon::Settings,
                 settings_active,
@@ -494,10 +506,26 @@ fn ui_rail_footer(
                     CmdPalette::TEXT_2
                 },
                 None,
-            )
-            .on_hover_text(tr("设置", "Settings"))
-            .clicked()
-            {
+            );
+            let settings_tip = match &update_ver {
+                Some(ver) => {
+                    let box_r = egui::Rect::from_center_size(
+                        settings_resp.rect.center(),
+                        egui::vec2(40.0, 40.0),
+                    );
+                    let dot_c = egui::pos2(box_r.max.x - 5.0, box_r.min.y + 5.0);
+                    ui.painter().circle_filled(dot_c, 4.4, CmdPalette::RAIL);
+                    ui.painter()
+                        .circle_filled(dot_c, 3.1, CmdPalette::ACCENT_HOVER);
+                    if i18n::is_en() {
+                        format!("Settings · Update v{} available", ver)
+                    } else {
+                        format!("设置 · 发现新版本 v{}", ver)
+                    }
+                }
+                None => tr("设置", "Settings").to_string(),
+            };
+            if settings_resp.on_hover_text(settings_tip).clicked() {
                 *action = Some(RailAction::OpenSettings);
             }
             let badge = if unadded > 0 {
@@ -559,6 +587,9 @@ fn apply_rail_action(app: &mut VmraCompanionApp, ctx: &egui::Context, action: Ra
         }
         RailAction::OpenSettings => {
             app.active_tab = ActiveTab::Settings;
+            if app.has_unskipped_update().is_some() {
+                app.scroll_settings_to_about_frames = 2;
+            }
         }
         RailAction::ToggleRail => {
             app.rail_expanded = !app.rail_expanded;
@@ -949,7 +980,7 @@ mod tests {
             r"D:\VMs\Win7.vmx",
         );
         assert!(tip_no_ip.contains(tr("未获取", "N/A")));
-        assert!(tip_no_ip.contains(tr("尚未设置密码", "Password not set")));
+        assert!(tip_no_ip.contains(tr("尚未填写账号密码", "Login not set")));
 
         assert_eq!(
             format_wide_vm_subtitle("Win10", "10.0.0.2", VmRunState::Running, false),
@@ -957,7 +988,7 @@ mod tests {
         );
         assert_eq!(
             format_wide_vm_subtitle("Win10", "10.0.0.2", VmRunState::Running, true),
-            format!("Win10 · {}", tr("待设密码", "No password"))
+            format!("Win10 · {}", tr("待填账号密码", "Login needed"))
         );
         assert_eq!(
             format_wide_vm_subtitle("Win10", "10.0.0.2", VmRunState::Suspended, false),

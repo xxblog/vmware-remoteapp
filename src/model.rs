@@ -12,7 +12,6 @@ pub const MAX_IDLE_TIMEOUT_MINS: u32 = 240;
 const DEFAULT_WAKE_TIMEOUT_SECS: u32 = 90;
 const MIN_WAKE_TIMEOUT_SECS: u32 = 15;
 const MAX_WAKE_TIMEOUT_SECS: u32 = 300;
-const DEFAULT_USERNAME: &str = "Administrator";
 const DEFAULT_PRESET_ID: &str = "balanced";
 
 /// 零堆分配忽略大小写字符串比较（ASCII 走单字节快速路径，非 ASCII 逐字符折叠）
@@ -134,6 +133,15 @@ pub struct AppStore {
     /// 开机自启时静默进入系统托盘（同时开启系统托盘与开机自启时生效，默认开启）
     #[serde(default = "default_true")]
     pub autostart_silent: bool,
+    /// 启动时自动检查 GitHub Releases 新版本（每 24 小时最多检查一次，仅提示不静默下载，默认开启）
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// 上次自动检查更新的 Unix 时间戳（秒）
+    #[serde(default)]
+    pub last_update_check_ts: u64,
+    /// 用户主动忽略的新版本号（如 "1.0.4"，手动检查更新仍可显示）
+    #[serde(default)]
+    pub skipped_update_version: String,
 }
 
 impl Default for AppStore {
@@ -151,6 +159,9 @@ impl Default for AppStore {
             minimize_to_tray: false,
             autostart_enabled: false,
             autostart_silent: true,
+            auto_check_updates: true,
+            last_update_check_ts: 0,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -174,7 +185,7 @@ pub struct VmRecord {
     pub last_ip: String,
     #[serde(default = "default_rdp_port")]
     pub rdp_port: u16,
-    #[serde(default = "default_username")]
+    #[serde(default)]
     pub username: String,
     /// 运行时内存明文密码（绝不直接序列化落盘）
     #[serde(skip)]
@@ -216,10 +227,6 @@ fn default_rdp_port() -> u16 {
     DEFAULT_RDP_PORT
 }
 
-fn default_username() -> String {
-    DEFAULT_USERNAME.to_string()
-}
-
 fn default_wake_timeout() -> u32 {
     DEFAULT_WAKE_TIMEOUT_SECS
 }
@@ -246,7 +253,7 @@ impl VmRecord {
             os_label,
             last_ip: String::new(),
             rdp_port: default_rdp_port(),
-            username: default_username(),
+            username: String::new(),
             password: String::new(),
             password_enc: None,
             auto_inject_rdp_cred: true,

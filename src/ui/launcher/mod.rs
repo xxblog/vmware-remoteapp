@@ -474,11 +474,13 @@ fn ui_single_vm_header_bar(
 
                 meta_badge(ui, &vm.os_label, CmdPalette::TEXT_2, CmdPalette::SURFACE);
 
-                if vm.password.is_empty() && vm_ctx.subview != VmSubView::Settings {
+                if (vm.username.trim().is_empty() || vm.password.is_empty())
+                    && vm_ctx.subview != VmSubView::Settings
+                {
                     let warn_resp = ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(tr("待填写密码", "Password Needed"))
+                                egui::RichText::new(tr("待填写账号密码", "Login Needed"))
                                     .size(11.0)
                                     .color(CmdPalette::AMBER),
                             )
@@ -488,8 +490,8 @@ fn ui_single_vm_header_bar(
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(tr(
-                            "点击前往设置填写 Windows 管理员密码",
-                            "Open Settings to enter the Windows administrator password",
+                            "点击前往设置填写 Windows 管理员用户名和密码",
+                            "Open Settings to enter the Windows administrator username and password",
                         ));
                     if warn_resp.clicked() {
                         *act = Some(HeaderAction::GoSettings);
@@ -581,7 +583,7 @@ fn ui_single_vm_header_bar(
             // 第二行：Linear 下划线分段导航
             let nav_w = ui.available_width();
             let app_cnt = vm.published_apps.len();
-            let no_pwd = vm.password.is_empty();
+            let no_pwd = vm.username.trim().is_empty() || vm.password.is_empty();
             let multi_on = app
                 .vm_ui
                 .get(vm_ctx.vm_id)
@@ -1600,8 +1602,8 @@ fn ui_all_apps_empty_state(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(
-                    "在左侧列表任选一台虚拟机，填写管理员密码后即可扫描并一键添加虚拟机内的软件。",
-                    "Select a VM from the left sidebar, enter its administrator password, and scan and add its apps.",
+                    "在左侧列表任选一台虚拟机，填写管理员用户名和密码后即可扫描并一键添加虚拟机内的软件。",
+                    "Select a VM from the left sidebar, enter its administrator username and password, then scan and add its apps.",
                 ))
                 .size(12.0)
                 .color(CmdPalette::TEXT_2),

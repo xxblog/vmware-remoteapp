@@ -24,7 +24,7 @@
 
 VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软件（如微信、QQ、办公套件、财务或旧版工具）直接变成宿主机桌面的独立无缝窗口，无需每次打开整个虚拟机桌面，支持剪贴板互通、高分屏缩放与多屏拖动。
 
-程序为约 2.6 MB 的纯 Rust 单文件绿色版，仅通过 VMware 自带的 VMware Tools 通道通信，不往虚拟机里安装任何第三方软件或后台服务。
+程序为约 2.7 MB 的纯 Rust 单文件绿色版，仅通过 VMware 自带的 VMware Tools 通道通信，不往虚拟机里安装任何第三方软件或后台服务。
 
 ## 使用前提
 
@@ -44,6 +44,7 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
 - **单机空闲自动挂起 / 关机** — 支持按虚拟机单独开启空闲自动挂起或关机（1–240 分钟，默认关闭），释放闲置内存。自动保护活跃远程窗口、同步到宿主机右下角的托盘软件（如挂机中的微信/QQ）以及 VMware 前台控制台，右侧栏实时显示倒计时并支持延后。
 - **7 项环境体检与一键修复** — 自动检测系统版本、管理员权限、远程桌面开关、监听端口、系统服务与防火墙规则，并提供一键修复。
 - **RDP 连接预设与双语界面** — 内置「默认」「高分屏（2K/4K）」「共享磁盘与外设」「轻量（兼容 Win7）」4 套预设，支持设置页实时切换简体中文 / English，无需重启。
+- **应用内安全更新** — 支持启动时 24 小时节流检查与「设置 → 关于」手动检查 GitHub Releases 新版本，强制核对 `SHA256SUMS.txt` 后原地热替换并平滑重启。
 
 ## 方案对比
 
@@ -76,12 +77,12 @@ VMware RemoteApp Studio 可以把本机 VMware Windows 虚拟机里安装的软�
 ## 快速上手
 
 1. **下载运行** — 前往 [Releases](https://github.com/xxblog/vmware-remoteapp/releases/latest) 下载单文件 `vmware-remoteapp.exe`，直接双击即可自动发现本机 VMware 虚拟机。
-2. **填写密码并修复环境** — 在左侧选中虚拟机，于「设置」保存 Windows 管理员用户名和密码，随后切换到「环境检测」点击 **一键修复**。
+2. **填写账号密码并修复环境** — 在左侧选中虚拟机，于「设置」保存 Windows 管理员用户名和密码，随后切换到「环境检测」点击 **一键修复**。
 3. **添加软件并启动** — 在「添加应用」扫描虚拟机软件（或手动填写 `.exe` 路径）并添加，即可在「全部应用」、系统托盘或桌面快捷方式中直接启动。
 
 ## 安全与卸载
 
-- **公开源码与自动构建** — Releases 发布的单文件均由 [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) 直接从公开源码编译并附带 `SHA256SUMS.txt`，无遥测统计、无后台联网。
+- **公开源码与自动构建** — Releases 发布的单文件均由 [GitHub Actions](https://github.com/xxblog/vmware-remoteapp/actions) 直接从公开源码编译并附带 `SHA256SUMS.txt`，无遥测统计；仅在检查更新时访问 GitHub Releases（可在设置中关闭），且应用内更新前强制校验 `SHA256SUMS.txt`。
 - **本机加密凭据** — 虚拟机密码通过 Windows 原生 DPAPI 绑定当前系统账户加密保存，连接时经 Win32 接口注入，不通过命令行暴露明文。
 - **仅修改 3 处系统原生开关** — 「一键修复」只在虚拟机内开启远程桌面、登记系统自带的 RemoteApp 白名单并放行对应端口，不植入第三方程序或常驻服务。
 - **干净卸载** — 若开启过开机自启，先在「设置」中关闭；退出后删除 `vmware-remoteapp.exe` 与 `%APPDATA%\VMware-RemoteApp-Studio` 即可完全清除。

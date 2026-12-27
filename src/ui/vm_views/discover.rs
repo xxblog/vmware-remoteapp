@@ -273,7 +273,7 @@ fn ui_manual_add_exe_card(
             );
             ui.add_space(8.0);
             let gap = 8.0_f32;
-            let btn_w = 104.0_f32;
+            let btn_w = 78.0_f32;
             let text_pad_total = 30.0_f32;
             let inputs_avail = (row_w - btn_w - gap * 3.0 - text_pad_total).max(180.0);
             let name_w = (inputs_avail * 0.22).clamp(76.0, 136.0);
@@ -310,7 +310,7 @@ fn ui_manual_add_exe_card(
                     || (primary_btn(
                         ui,
                         Some(CmdIcon::Plus),
-                        tr("直接添加", "Add"),
+                        tr("添加", "Add"),
                         !vm_busy && has_path,
                         false,
                     )
