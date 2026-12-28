@@ -1,10 +1,11 @@
+use crate::i18n::tr;
 use crate::model::{
     sanitize_custom_rdp_lines, AppStore, AudioOutputMode, AuthLevelMode, ConnectionProfile,
     DriveRedirectMode, KeyboardHookMode, PublishedApp, RdpPreset, VmRecord, DEFAULT_RDP_PORT,
 };
 use crate::proc_util::{
     format_cmd_error, ps_single_quote_escape, run_cmd_with_timeout, run_temp_ps1,
-    write_utf8_bom_file,
+    system32_tool_path, write_utf8_bom_file,
 };
 use crate::win_api;
 use std::fmt::Write as _;
@@ -198,9 +199,20 @@ pub fn build_preset_preview_rdp(p: &RdpPreset) -> String {
     out
 }
 
+fn sanitize_rdp_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn build_rdp_text(ip: &str, vm: &VmRecord, app: &PublishedApp, p: &RdpPreset) -> String {
     let mut out = String::with_capacity(1024);
     write_full_addr_header(&mut out, ip, vm.rdp_port);
+    let safe_name = sanitize_rdp_single_line(&app.name);
+    let safe_user = sanitize_rdp_single_line(&vm.username);
+    let safe_cmd = sanitize_rdp_single_line(&app.cmdline);
     let _ = write!(
         out,
         "remoteapplicationmode:i:1\r\n\
@@ -209,14 +221,14 @@ pub fn build_rdp_text(ip: &str, vm: &VmRecord, app: &PublishedApp, p: &RdpPreset
          alternate shell:s:rdpinit.exe\r\n\
          disableremoteappcapscheck:i:{caps}\r\n",
         alias = app.alias,
-        name = app.name,
+        name = safe_name,
         caps = bool_i(p.win7_caps_bypass),
     );
-    if !vm.username.trim().is_empty() {
-        let _ = write!(out, "username:s:{}\r\n", vm.username.trim());
+    if !safe_user.is_empty() {
+        let _ = write!(out, "username:s:{}\r\n", safe_user);
     }
-    if !app.cmdline.trim().is_empty() {
-        let _ = write!(out, "remoteapplicationcmdline:s:{}\r\n", app.cmdline.trim());
+    if !safe_cmd.is_empty() {
+        let _ = write!(out, "remoteapplicationcmdline:s:{}\r\n", safe_cmd);
     }
     write_preset_common_lines(&mut out, p, "\r\n");
     out
@@ -226,8 +238,9 @@ fn build_full_desktop_rdp_text(ip: &str, vm: &VmRecord, p: &RdpPreset) -> String
     let mut out = String::with_capacity(1024);
     write_full_addr_header(&mut out, ip, vm.rdp_port);
     write_desktop_geometry_lines(&mut out, p, "\r\n");
-    if !vm.username.trim().is_empty() {
-        let _ = write!(out, "username:s:{}\r\n", vm.username.trim());
+    let safe_user = sanitize_rdp_single_line(&vm.username);
+    if !safe_user.is_empty() {
+        let _ = write!(out, "username:s:{}\r\n", safe_user);
     }
     write_preset_common_lines(&mut out, p, "\r\n");
     out
@@ -353,6 +366,22 @@ fn is_uac_cancelled_message(detail: &str) -> bool {
     detail.contains("已取消") || detail.to_ascii_lowercase().contains("canceled")
 }
 
+fn locate_rdpsign_exe() -> Option<PathBuf> {
+    let sys_p = system32_tool_path("rdpsign.exe");
+    if sys_p.is_file() {
+        return Some(sys_p);
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let cand = dir.join("rdpsign.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// 调用系统原生 `rdpsign.exe /sha256` 对 `.rdp` 文件进行数字签名
 /// 注意：Windows `rdpsign.exe /sha256 <HASH>` 指定的是 SHA-256 签名算法，但 `<HASH>` 必须是 40 位证书 SHA-1 Thumbprint
 fn sign_rdp_file(rdp_path: &Path, cert_sha1: &str) -> Result<(), String> {
@@ -360,7 +389,14 @@ fn sign_rdp_file(rdp_path: &Path, cert_sha1: &str) -> Result<(), String> {
     if !is_valid_sha1_hex(hash) {
         return Err("无效的证书 SHA-1 指纹（应为 40 位十六进制）".into());
     }
-    let mut cmd = Command::new("rdpsign.exe");
+    let rdpsign = locate_rdpsign_exe().ok_or_else(|| {
+        tr(
+            "当前 Windows 系统未内置 rdpsign.exe（家庭版或精简版系统常见），无法自动签名 .rdp 文件",
+            "rdpsign.exe is not installed on this Windows edition (common on Home or stripped builds)",
+        )
+        .to_string()
+    })?;
+    let mut cmd = Command::new(rdpsign);
     cmd.args(["/sha256", hash, "/q"])
         .arg(rdp_path)
         .creation_flags(win_api::CREATE_NO_WINDOW);
@@ -372,10 +408,18 @@ fn sign_rdp_file(rdp_path: &Path, cert_sha1: &str) -> Result<(), String> {
 }
 
 /// 一键初始化本机自签证书并注册系统级发布者信任（消除 RemoteApp 未知发布者安全警告）：
+/// 0. 先前置校验 `rdpsign.exe` 存在，防止家庭版/精简版先弹 UAC 写入孤儿根证书；
 /// 1. 在 `CurrentUser\My` 生成或复用 10 年期、私钥不可导出的专属自签证书；
 /// 2. 请求一次 UAC 管理员授权，将纯公钥安装至 `LocalMachine\Root` 并将 SHA1/SHA256 指纹合并写入 `TrustedCertThumbprints`；
 /// 3. 现场签发一份临时 `.rdp` 验证 `rdpsign.exe` 链路 100% 畅通。
 pub fn setup_rdp_auto_signing() -> Result<RdpSignCertInfo, String> {
+    if locate_rdpsign_exe().is_none() {
+        return Err(tr(
+            "当前 Windows 系统未包含 rdpsign.exe（Windows 家庭版或精简版常见），不支持自动签名免弹窗；你仍可正常使用所有 RemoteApp 功能。",
+            "rdpsign.exe is missing on this Windows edition (common on Home/lite builds); auto-signing is unavailable, while all RemoteApp features work normally.",
+        )
+        .into());
+    }
     let stamp = &uuid::Uuid::new_v4().to_string()[..8];
     let tmp_dir = std::env::temp_dir();
     let cer_path = tmp_dir.join(format!("vmra_signer_{}.cer", stamp));
@@ -391,6 +435,9 @@ $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My' | Where-Object {{
     $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt $now.AddDays(30)
 }} | Sort-Object NotAfter -Descending | Select-Object -First 1
 if (-not $cert) {{
+    if (-not (Get-Command New-SelfSignedCertificate -ErrorAction SilentlyContinue)) {{
+        throw 'New-SelfSignedCertificate is not available on Windows 7 or stripped PowerShell.'
+    }}
     $cert = New-SelfSignedCertificate -Subject $subject -FriendlyName 'VMware RemoteApp Local Signer' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3') -NotAfter $now.AddYears(10)
 }}
 $sha1 = $cert.Thumbprint.ToUpperInvariant()
@@ -571,6 +618,18 @@ fn update_hkcu_trusted_thumbprints(thumbprints: &[&str], add: bool) -> Result<()
     Ok(())
 }
 
+fn build_elevated_ps1_wrapper(elev_ps: &Path) -> String {
+    let ps_exe = system32_tool_path(r"WindowsPowerShell\v1.0\powershell.exe");
+    // PowerShell 5.1 的 Start-Process -ArgumentList 数组不会自动为含空格参数加双引号，必须显式包裹 \"...\"
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $p = Start-Process -FilePath '{ps_exe}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{script}\"')\n\
+         exit $p.ExitCode\n",
+        ps_exe = ps_single_quote_escape(&ps_exe.to_string_lossy()),
+        script = ps_single_quote_escape(&elev_ps.to_string_lossy()),
+    )
+}
+
 fn run_elevated_ps1(
     elev_ps: &Path,
     ok_marker: &Path,
@@ -580,12 +639,7 @@ fn run_elevated_ps1(
     write_utf8_bom_file(elev_ps, script).map_err(|e| e.replace("临时脚本", "提权脚本"))?;
     let _ = fs::remove_file(ok_marker);
 
-    let wrapper = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}')\n\
-         exit $p.ExitCode\n",
-        ps_single_quote_escape(&elev_ps.to_string_lossy()),
-    );
+    let wrapper = build_elevated_ps1_wrapper(elev_ps);
     let run_res = run_temp_ps1("vmra_ps", &wrapper, timeout);
     let marker_ok = ok_marker.exists();
     let _ = fs::remove_file(elev_ps);
@@ -621,10 +675,18 @@ fn launch_rdp_target(
         let _ = sign_rdp_file(&path, &store.rdp_sign_sha1);
     }
 
-    Command::new("mstsc.exe")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("{}: {}", spawn_err_label, e))?;
+    let mstsc = system32_tool_path("mstsc.exe");
+    Command::new(&mstsc).arg(&path).spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            tr(
+                "未找到系统远程桌面客户端 mstsc.exe（常见于过度精简的 Windows 系统）",
+                "Windows Remote Desktop client (mstsc.exe) was not found on this system",
+            )
+            .to_string()
+        } else {
+            format!("{}: {}", spawn_err_label, e)
+        }
+    })?;
     Ok(path)
 }
 
@@ -1025,5 +1087,13 @@ mod tests {
         assert!(mig_script.contains("VMware RemoteApp:*"));
         assert!(mig_script.contains(r"bin\vmware-remoteapp.exe"));
         assert!(mig_script.contains("^--(launch|desktop)"));
+
+        // 含空格用户名路径的提权脚本参数必须显式带双引号（防止 PS 5.1 Start-Process 拆参失败）
+        let elev_wrap =
+            build_elevated_ps1_wrapper(Path::new(r"C:\Users\John Doe\AppData\Local\Temp\test.ps1"));
+        assert!(elev_wrap.contains(r#"'-File','"C:\Users\John Doe\AppData\Local\Temp\test.ps1"'"#));
+
+        // .rdp 单行字段清洗（拒绝注入换行）
+        assert_eq!(sanitize_rdp_single_line("App\r\nmalicious:s:1"), "Appmalicious:s:1");
     }
 }

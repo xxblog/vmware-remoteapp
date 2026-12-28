@@ -60,41 +60,209 @@ pub fn attach_command_window_cloak(cc: &eframe::CreationContext<'_>) -> StartupW
     )
 }
 
+fn read_be_u16(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// 严格校验 TrueType/OpenType/TTC 字体结构（含 `cmap`/`hhea`/`maxp`/`head` 必需表与 `unitsPerEm ∈ [16, 16384]`），
+/// 防止精简/魔改系统中的损坏字体在 `epaint` 首帧解析时触发 `panic = "abort"`。
+fn is_valid_sfnt_font_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len < 64 {
+        return false;
+    }
+    let head_read_len = (file_len.min(64 * 1024)) as usize;
+    let mut buf = vec![0u8; head_read_len];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    let face_off = if &buf[..4] == b"ttcf" {
+        let Some(num_fonts) = read_be_u32(&buf, 8) else {
+            return false;
+        };
+        if num_fonts == 0 {
+            return false;
+        }
+        let Some(off) = read_be_u32(&buf, 12) else {
+            return false;
+        };
+        off as usize
+    } else {
+        0usize
+    };
+    validate_sfnt_face_with_file(&buf, face_off, file_len, &mut f)
+}
+
+fn validate_sfnt_face_with_file<R: std::io::Read + std::io::Seek>(
+    head_buf: &[u8],
+    face_off: usize,
+    file_len: u64,
+    reader: &mut R,
+) -> bool {
+    let Some(magic) = head_buf.get(face_off..face_off + 4) else {
+        return false;
+    };
+    if !matches!(magic, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true") {
+        return false;
+    }
+    let Some(num_tables) = read_be_u16(head_buf, face_off + 4) else {
+        return false;
+    };
+    if num_tables == 0 || num_tables > 256 {
+        return false;
+    }
+    let dir_start = face_off + 12;
+    let dir_end = dir_start + (num_tables as usize) * 16;
+    if dir_end > head_buf.len() {
+        return false;
+    }
+    let mut has_cmap = false;
+    let mut has_hhea = false;
+    let mut has_maxp = false;
+    let mut head_table: Option<(u64, u64)> = None;
+    for i in 0..num_tables as usize {
+        let rec = dir_start + i * 16;
+        let tag = &head_buf[rec..rec + 4];
+        let off = read_be_u32(head_buf, rec + 8).unwrap_or(0) as u64;
+        let len = read_be_u32(head_buf, rec + 12).unwrap_or(0) as u64;
+        if len == 0 || off.saturating_add(len) > file_len {
+            continue;
+        }
+        match tag {
+            b"cmap" => has_cmap = true,
+            b"hhea" => has_hhea = true,
+            b"maxp" => has_maxp = true,
+            b"head" if len >= 54 => head_table = Some((off, len)),
+            _ => {}
+        }
+    }
+    if !(has_cmap && has_hhea && has_maxp) {
+        return false;
+    }
+    let Some((head_off, _)) = head_table else {
+        return false;
+    };
+    let units_per_em = if (head_off + 20) as usize <= head_buf.len() {
+        read_be_u16(head_buf, head_off as usize + 18)
+    } else {
+        let mut raw = [0u8; 2];
+        if reader.seek(std::io::SeekFrom::Start(head_off + 18)).is_ok()
+            && reader.read_exact(&mut raw).is_ok()
+        {
+            Some(u16::from_be_bytes(raw))
+        } else {
+            None
+        }
+    };
+    matches!(units_per_em, Some(16..=16384))
+}
+
+fn is_symbol_only_font_filename(file_name_lower: &str) -> bool {
+    const SYMBOL_PREFIXES: &[&str] = &[
+        "marlett",
+        "wingding",
+        "webdings",
+        "symbol",
+        "segmdl2",
+        "holomdl2",
+        "segoeicons",
+        "seguiemj",
+        "seguisym",
+        "mtsorts",
+        "bookshelf",
+        "refspcl",
+    ];
+    SYMBOL_PREFIXES.iter().any(|p| file_name_lower.starts_with(p))
+}
+
+fn try_load_single_sys_font(path: &Path) -> Option<FontData> {
+    if !is_valid_sfnt_font_file(path) {
+        return None;
+    }
+    if let Some(mapped) = map_readonly_static(path) {
+        return Some(FontData::from_static(mapped));
+    }
+    std::fs::read(path).ok().map(FontData::from_owned)
+}
+
 fn load_sys_font_zero_copy(fonts_dir: &Path, candidates: &[&str]) -> Option<FontData> {
     for fname in candidates {
-        let p = fonts_dir.join(fname);
-        if p.is_file() {
-            if let Some(mapped) = map_readonly_static(&p) {
-                return Some(FontData::from_static(mapped));
-            }
-            if let Ok(bytes) = std::fs::read(&p) {
-                return Some(FontData::from_owned(bytes));
+        if let Some(fd) = try_load_single_sys_font(&fonts_dir.join(fname)) {
+            return Some(fd);
+        }
+    }
+    None
+}
+
+/// 精简版 Windows 若移除了全部常规首选字体，则扫描系统 Fonts 目录兜底任意有效文本字体（排除符号/图标字体）
+fn load_any_fallback_sys_font(fonts_dir: &Path) -> Option<FontData> {
+    let entries = std::fs::read_dir(fonts_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let lower_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_symbol_only_font_filename(&lower_name) {
+            continue;
+        }
+        let ext_ok = lower_name.ends_with(".ttf")
+            || lower_name.ends_with(".ttc")
+            || lower_name.ends_with(".otf");
+        if ext_ok {
+            if let Some(fd) = try_load_single_sys_font(&p) {
+                return Some(fd);
             }
         }
     }
     None
 }
 
-/// 应用 Command 曜石主题与系统中文字体（零私有堆内存文件映射，兼容非 C 盘与多字体回退）
+/// 应用 Command 曜石主题与系统中文字体（零私有堆内存文件映射，完整兼容简/繁中文、非 C 盘与精简系统回退）
 pub fn apply_command_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     let mut fonts = FontDefinitions::empty();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let fonts_dir = PathBuf::from(windir).join("Fonts");
 
-    // 1. 系统原生中文字体（共享只读文件映射，不消耗 19MB 私有内存）
-    if let Some(zh_font) = load_sys_font_zero_copy(
+    // 1. 优先系统原生简/繁体中文字体（含繁体 Windows 默认的 msjh.ttc / mingliu.ttc，防止繁体系统豆腐块）
+    let primary_font = load_sys_font_zero_copy(
         &fonts_dir,
         &[
             "msyh.ttc",
             "msyh.ttf",
+            "msjh.ttc",
+            "msjh.ttf",
             "Deng.ttf",
             "simhei.ttf",
             "simsun.ttc",
+            "simsun.ttf",
+            "mingliu.ttc",
+            "simfang.ttf",
+            "simkai.ttf",
+            "yugothm.ttc",
             "segoeui.ttf",
+            "tahoma.ttf",
             "arial.ttf",
+            "micross.ttf",
+            "calibri.ttf",
         ],
-    ) {
+    )
+    .or_else(|| load_any_fallback_sys_font(&fonts_dir));
+    if let Some(zh_font) = primary_font {
         fonts.font_data.insert("sys_zh".into(), zh_font);
         fonts
             .families
@@ -200,4 +368,44 @@ pub fn apply_command_theme(ctx: &egui::Context) {
     style.spacing.scroll.active_handle_opacity = 0.18;
     style.spacing.scroll.interact_handle_opacity = 0.36;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sfnt_font_header_validation() {
+        // 构造最小合法 SFNT（包含 cmap/hhea/maxp/head，unitsPerEm=1000）
+        let mut ttf = vec![0u8; 256];
+        ttf[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        ttf[4..6].copy_from_slice(&4u16.to_be_bytes());
+        let tables: [(&[u8; 4], u32, u32); 4] = [
+            (b"cmap", 100, 16),
+            (b"head", 120, 54),
+            (b"hhea", 180, 16),
+            (b"maxp", 200, 16),
+        ];
+        for (idx, (tag, off, len)) in tables.iter().enumerate() {
+            let r = 12 + idx * 16;
+            ttf[r..r + 4].copy_from_slice(*tag);
+            ttf[r + 8..r + 12].copy_from_slice(&off.to_be_bytes());
+            ttf[r + 12..r + 16].copy_from_slice(&len.to_be_bytes());
+        }
+        // head.unitsPerEm = 1000
+        ttf[120 + 18..120 + 20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut cursor = std::io::Cursor::new(&ttf);
+        assert!(validate_sfnt_face_with_file(&ttf, 0, ttf.len() as u64, &mut cursor));
+
+        // 越界 unitsPerEm = 4 必须被拦截，防止 epaint panic
+        let mut bad_upem = ttf.clone();
+        bad_upem[120 + 18..120 + 20].copy_from_slice(&4u16.to_be_bytes());
+        let mut cur_bad = std::io::Cursor::new(&bad_upem);
+        assert!(!validate_sfnt_face_with_file(&bad_upem, 0, bad_upem.len() as u64, &mut cur_bad));
+
+        // 符号字体黑名单
+        assert!(is_symbol_only_font_filename("marlett.ttf"));
+        assert!(is_symbol_only_font_filename("wingding.ttf"));
+        assert!(!is_symbol_only_font_filename("msjh.ttc"));
+    }
 }

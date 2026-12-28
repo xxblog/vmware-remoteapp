@@ -531,7 +531,10 @@ enum WorkerMsg {
         vm_name: String,
         res: Result<(), String>,
     },
-    VmrunDetected(Option<(String, &'static str)>),
+    VmrunDetected {
+        detected: Option<(String, &'static str)>,
+        warning: Option<String>,
+    },
     VmwareGuiOpened {
         vm_id: String,
         vmx_path: String,
@@ -576,6 +579,7 @@ pub struct VmraCompanionApp {
     known_vmx_keys: HashSet<String>,
     pub scanned_cache: Vec<ScannedVm>,
     pub cached_vmrun_detect: Option<(String, &'static str)>,
+    pub cached_vmrun_warning: Option<String>,
 
     // Command 曜石布局状态
     pub rail_expanded: bool,
@@ -865,6 +869,9 @@ impl VmraCompanionApp {
         apply_command_theme(&cc.egui_ctx);
         let mut store = outcome.store;
         let cached_vmrun_detect = vmware_bridge::locate_vmrun_with_type(&store.custom_vmrun_path);
+        let cached_vmrun_warning = cached_vmrun_detect
+            .as_ref()
+            .and_then(|(p, _)| vmware_bridge::check_vmrun_vix_warning(p));
         let (tx, rx) = mpsc::channel();
 
         // 开机自启持久化自愈
@@ -926,6 +933,7 @@ impl VmraCompanionApp {
             known_vmx_keys,
             scanned_cache: Vec::new(),
             cached_vmrun_detect,
+            cached_vmrun_warning,
             rail_expanded,
             show_inspector: true,
             narrow_inspector_open: false,
@@ -987,6 +995,9 @@ impl VmraCompanionApp {
             app.push_log(LogLevel::Warn, warn);
         }
         if let Some(warn) = autostart_sync_warn {
+            app.push_log(LogLevel::Warn, warn);
+        }
+        if let Some(warn) = app.cached_vmrun_warning.clone() {
             app.push_log(LogLevel::Warn, warn);
         }
         // 启动时后台静默迁移桌面上可能指向旧路径的快捷方式到固定副本（零阻塞主线程）
@@ -1142,7 +1153,10 @@ impl VmraCompanionApp {
     pub fn refresh_vmrun_detect_cache_async(&mut self, custom_path: String, ctx: egui::Context) {
         self.spawn_worker(ctx, move |tx, _| {
             let detected = vmware_bridge::locate_vmrun_with_type(&custom_path);
-            let _ = tx.send(WorkerMsg::VmrunDetected(detected));
+            let warning = detected
+                .as_ref()
+                .and_then(|(p, _)| vmware_bridge::check_vmrun_vix_warning(p));
+            let _ = tx.send(WorkerMsg::VmrunDetected { detected, warning });
         });
     }
 
@@ -2610,24 +2624,28 @@ impl VmraCompanionApp {
             let _ = store::save_store(&self.store);
         }
         if !silent {
-            self.push_log(
-                LogLevel::Success,
-                if i18n::is_en() {
-                    format!(
-                        "Ready · Detected {} local VM(s) ({} running), {} managed",
-                        total,
-                        running_cnt,
-                        self.store.vms.len()
-                    )
-                } else {
-                    format!(
-                        "就绪 · 本机扫描到 {} 台虚拟机（{} 台运行中），库中已管理 {} 台",
-                        total,
-                        running_cnt,
-                        self.store.vms.len()
-                    )
-                },
-            );
+            if let Some(warn) = self.cached_vmrun_warning.clone() {
+                self.push_log(LogLevel::Warn, warn);
+            } else {
+                self.push_log(
+                    LogLevel::Success,
+                    if i18n::is_en() {
+                        format!(
+                            "Ready · Detected {} local VM(s) ({} running), {} managed",
+                            total,
+                            running_cnt,
+                            self.store.vms.len()
+                        )
+                    } else {
+                        format!(
+                            "就绪 · 本机扫描到 {} 台虚拟机（{} 台运行中），库中已管理 {} 台",
+                            total,
+                            running_cnt,
+                            self.store.vms.len()
+                        )
+                    },
+                );
+            }
         }
     }
 
@@ -3086,8 +3104,12 @@ impl VmraCompanionApp {
                     }
                     Err(e) => self.push_log(LogLevel::Error, e),
                 },
-                WorkerMsg::VmrunDetected(detected) => {
+                WorkerMsg::VmrunDetected { detected, warning } => {
                     self.cached_vmrun_detect = detected;
+                    self.cached_vmrun_warning = warning.clone();
+                    if let Some(w) = warning {
+                        self.push_log(LogLevel::Warn, w);
+                    }
                 }
                 WorkerMsg::VmwareGuiOpened {
                     vm_id,

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.5] - 2026-12-28
+
+### Fixed
+- Suppress system `vix.dll` error popups for `vmrun.exe`, resolve alternate VIX runtime paths, and report missing VIX runtimes in Settings
+- Capture GUI/OpenGL startup failures and panics with native diagnostic dialogs and startup logs instead of silent exits
+- Validate SFNT/TTC font tables before mapping, add Traditional Chinese fallbacks, and exclude symbol-only fonts
+- Auto-recover missing system tray icons, allow UIPI tray messages when elevated, and clamp tray menus with per-monitor DPI scaling
+- Fix `vmrun.exe` driver detection (`ws`/`player`) for standalone VIX with VMware Player, `|HH` config path decoding, and portable VMware discovery
+- Fix elevated `.rdp` signing under spaced user profile paths, pre-check `rdpsign.exe`, and escape Unicode curly quotes in PowerShell scripts
+- Add cross-process mutex and retry for `store.json` writes, tighten single-instance window matching, and skip `vmrun list` polling when all VMs are off
+
 ## [1.0.4] - 2026-12-27
 
 ### Added
@@ -52,6 +63,7 @@ All notable changes to this project will be documented in this file.
 - Built-in RDP presets, DPAPI credential storage, and optional `.rdp` self-signing
 - Dark Win32 system tray, Windows startup integration, and English / Simplified Chinese UI
 
+[1.0.5]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.1...v1.0.2

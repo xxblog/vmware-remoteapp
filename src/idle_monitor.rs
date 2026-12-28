@@ -364,8 +364,12 @@ fn run_idle_monitor_loop(
             continue;
         }
 
-        // 每隔约 30 秒同步一次真实运行态，确保主窗口隐身托盘期间也能感知桌面快捷方式唤醒或外部手动关机
-        if tick_count == 1 || tick_count % VMRUN_STATE_SYNC_EVERY_TICKS == 0 {
+        // 每隔约 30 秒同步一次真实运行态，确保主窗口隐身托盘期间也能感知桌面快捷方式唤醒或外部手动关机；
+        // 若宿主机无任何 vmware-vmx*.exe 进程且所有受管启用 VM 均已知为非运行态，直接跳过 vmrun list 零子进程。
+        let has_any_running_tracked = vms.iter().any(|v| v.enabled && v.run_state == VmRunState::Running);
+        let should_poll_vmrun = (tick_count == 1 || tick_count % VMRUN_STATE_SYNC_EVERY_TICKS == 0)
+            && (has_any_running_tracked || !win_api::list_vmware_vmx_pids().is_empty());
+        if should_poll_vmrun {
             if let Some(running_keys) = vmware_bridge::list_running_vmx_keys(&custom_vmrun) {
                 let mut input_updates: Vec<(String, VmRunState, Option<String>)> = Vec::new();
                 for vm in &mut vms {

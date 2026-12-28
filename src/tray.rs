@@ -11,8 +11,8 @@ use crate::win_api::ffi::{
     get_window_user_data, set_window_user_data, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetMessageW, GetModuleHandleW, MsgW, PostQuitMessage, RegisterClassExW,
     TranslateMessage, WndClassExW, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WM_TRAY_FORCE_EXIT, WM_TRAY_REFRESH_ICON, WM_TRAY_SETTLE_HIDDEN, WM_TRAY_SHUTDOWN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_TIMER, WM_TRAY_FORCE_EXIT, WM_TRAY_REFRESH_ICON, WM_TRAY_SETTLE_HIDDEN, WM_TRAY_SHOW_MAIN,
+    WM_TRAY_SHUTDOWN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -447,9 +447,10 @@ fn build_tray_menu_spec(
         });
     }
 
-    // 3. 虚拟机子菜单（直连桌面、可滚轮滚动的带图标应用列表与电源控制）
+    // 3. 虚拟机子菜单（超过 6 台自动启用滚轮滚动组，避免低分屏下把底部「退出」挤出屏幕）
     if !snap.vms.is_empty() {
         root_items.push(TrayMenuItem::Separator);
+        let mut vm_menu_items = Vec::with_capacity(snap.vms.len());
         for vm in &snap.vms {
             let mut sub_items = Vec::new();
             let desktop_id = alloc(TrayMenuAction::LaunchDesktop {
@@ -545,12 +546,20 @@ fn build_tray_menu_spec(
                 }
             }
 
-            root_items.push(TrayMenuItem::SubMenu {
+            vm_menu_items.push(TrayMenuItem::SubMenu {
                 label: vm.name.clone(),
                 status_label: vm.state.label().into(),
                 status_state: vm.state,
                 items: sub_items,
             });
+        }
+        if vm_menu_items.len() > 6 {
+            root_items.push(TrayMenuItem::ScrollGroup {
+                items: vm_menu_items,
+                max_visible: 6,
+            });
+        } else {
+            root_items.extend(vm_menu_items);
         }
 
         // 若当前有运行中虚拟机，提供一键全部挂起与全部关机快捷项
@@ -967,7 +976,10 @@ fn spawn_async_tray_state_refresh(state: &TrayThreadState) -> bool {
 }
 
 fn spawn_self_cli(args: &[&str]) {
-    if let Ok(exe) = std::env::current_exe() {
+    let exe_opt = store::effective_stable_exe_path()
+        .ok()
+        .or_else(|| std::env::current_exe().ok());
+    if let Some(exe) = exe_opt {
         let mut cmd = std::process::Command::new(exe);
         cmd.args(args);
         let _ = cmd.spawn();
@@ -1362,6 +1374,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
+            WM_TRAY_SHOW_MAIN => {
+                notify_show_main(hwnd, &mut *state_ptr);
+                return 0;
+            }
             WM_TRAY_REFRESH_ICON => {
                 sync_tray_icon_appearance(hwnd, &mut *state_ptr);
                 return 0;
@@ -1395,6 +1411,10 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_TIMER if wparam == TRAY_WATCH_TIMER_ID => {
                 let state = &mut *state_ptr;
+                // 若开机早期或 Explorer 重启瞬间 NIM_ADD 失败，自动每 2 秒重试注册，绝不让托盘永久消失
+                if !state.icon_added {
+                    ensure_tray_icon_state(hwnd, state, true);
+                }
                 sync_tray_icon_appearance(hwnd, state);
                 // 隐藏/最小化防空转安全阀：检测主线程是否因 OS 系统广播等意外陷入 eframe ControlFlow::Poll 忙等，
                 // 若 2 秒内主线程异常消耗 > 150ms CPU，立刻补发 1 次合成 WM_PAINT 让其归位回 0% 休眠态。
@@ -1535,6 +1555,10 @@ fn run_tray_thread(
 
         let taskbar_msg_w = win_api::to_wide_null(OsStr::new("TaskbarCreated"));
         let msg_taskbar_created = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
+        // 管理员提权运行时，放行来自普通权限 Explorer 与二次启动进程的托盘重建/唤醒/退场消息（防 UIPI 拦截）
+        win_api::allow_window_message_uipi(hwnd, msg_taskbar_created);
+        win_api::allow_window_message_uipi(hwnd, WM_TRAY_SHOW_MAIN);
+        win_api::allow_window_message_uipi(hwnd, WM_TRAY_FORCE_EXIT);
         let h_icon_idle = load_tray_icon_res(h_instance, 1);
         let h_icon_running = load_tray_icon_res(h_instance, 2);
         let initial_pids = win_api::list_vmware_vmx_pids();

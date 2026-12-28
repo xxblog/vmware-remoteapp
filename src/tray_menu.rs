@@ -152,6 +152,12 @@ struct BlendFunction {
     alpha_format: u8,
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+}
+
 #[link(name = "msimg32")]
 extern "system" {
     fn AlphaBlend(
@@ -458,24 +464,71 @@ struct DarkThemeGdi {
     dot_gray_pen: *mut c_void,
 }
 
-impl DarkThemeGdi {
-    unsafe fn new(ref_hwnd: *mut c_void) -> Self {
-        let hdc = GetDC(ref_hwnd);
-        let dpi_y = if !hdc.is_null() {
-            let d = GetDeviceCaps(hdc, LOGPIXELSY);
-            let _ = ReleaseDC(ref_hwnd, hdc);
-            if d > 0 { d } else { 96 }
+/// 优先查询鼠标所在显示器的真实有效 DPI（适配混合缩放多屏，Win7 无 shcore.dll 时平滑回退主屏 DPI）
+unsafe fn query_dpi_for_point(ref_hwnd: *mut c_void, pt: PointW) -> i32 {
+    type GetDpiForMonitorFn =
+        unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32;
+    static GET_DPI_FOR_MONITOR: std::sync::OnceLock<Option<GetDpiForMonitorFn>> =
+        std::sync::OnceLock::new();
+    let func = *GET_DPI_FOR_MONITOR.get_or_init(|| {
+        let dll_w = win_api::to_wide_null(OsStr::new("shcore.dll"));
+        let hmod = LoadLibraryW(dll_w.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, b"GetDpiForMonitor\0".as_ptr());
+        if proc.is_null() {
+            None
         } else {
-            96
-        };
+            Some(std::mem::transmute::<*mut c_void, GetDpiForMonitorFn>(proc))
+        }
+    });
+
+    if let Some(get_dpi) = func {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut dpi_x: u32 = 0;
+            let mut dpi_y: u32 = 0;
+            if get_dpi(hmon, 0 /* MDT_EFFECTIVE_DPI */, &mut dpi_x, &mut dpi_y) == 0 && dpi_y > 0 {
+                return dpi_y as i32;
+            }
+        }
+    }
+
+    let hdc = GetDC(ref_hwnd);
+    if !hdc.is_null() {
+        let d = GetDeviceCaps(hdc, LOGPIXELSY);
+        let _ = ReleaseDC(ref_hwnd, hdc);
+        if d > 0 {
+            return d;
+        }
+    }
+    96
+}
+
+fn select_tray_font_face() -> &'static str {
+    if i18n::is_en() {
+        return "Segoe UI";
+    }
+    // Win8+ 系统有 msyh.ttc（含 Microsoft YaHei UI）；繁体系统优先 Microsoft JhengHei；Win7 回退 Microsoft YaHei 避免点阵字
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let fonts = std::path::Path::new(&windir).join("Fonts");
+    if fonts.join("msyh.ttc").is_file() {
+        "Microsoft YaHei UI"
+    } else if fonts.join("msjh.ttc").is_file() || fonts.join("msjh.ttf").is_file() {
+        "Microsoft JhengHei"
+    } else {
+        "Microsoft YaHei"
+    }
+}
+
+impl DarkThemeGdi {
+    unsafe fn new(ref_hwnd: *mut c_void, pt: PointW) -> Self {
+        let dpi_y = query_dpi_for_point(ref_hwnd, pt);
         let scale = (dpi_y as f32 / 96.0).clamp(1.0, 2.5);
         let font_px = -(13.5 * scale).round() as i32;
         let badge_font_px = -(9.5 * scale).round() as i32;
-        let face_name = if i18n::is_en() {
-            "Segoe UI"
-        } else {
-            "Microsoft YaHei UI"
-        };
+        let face_name = select_tray_font_face();
         let face_w = win_api::to_wide_null(OsStr::new(face_name));
         let mk_font = |h: i32, weight: i32| {
             CreateFontW(
@@ -810,9 +863,12 @@ impl PopupSession {
             return;
         };
 
-        let Some(mut sub_state) =
-            build_popup_panel(&self.theme, self.root.as_ref().unwrap().hwnd, &sub_items)
-        else {
+        let Some(mut sub_state) = build_popup_panel(
+            &self.theme,
+            self.root.as_ref().unwrap().hwnd,
+            &sub_items,
+            self.work_area.height(),
+        ) else {
             return;
         };
         let gap = self.theme.px(2.0);
@@ -973,6 +1029,7 @@ unsafe fn build_popup_panel(
     theme: &DarkThemeGdi,
     ref_hwnd: *mut c_void,
     items: &[TrayMenuItem],
+    max_panel_height: i32,
 ) -> Option<PopupPanelState> {
     let hdc = GetDC(ref_hwnd);
     let pad_y = theme.px(PAD_Y_LOGICAL);
@@ -1057,7 +1114,52 @@ unsafe fn build_popup_panel(
     }
 
     let width = needed_w.clamp(min_w, max_w);
-    let height = y + pad_y;
+    let mut height = y + pad_y;
+    let max_allowed_h = (max_panel_height - 16).max(row_h * 4);
+    if height > max_allowed_h && !scroll_groups.is_empty() {
+        let mut excess = height - max_allowed_h;
+        let min_group_h = (row_h * 2).max(1);
+        let mut shrunk_by: Vec<i32> = vec![0; scroll_groups.len()];
+        for (gi, sg) in scroll_groups.iter_mut().enumerate() {
+            if excess <= 0 {
+                break;
+            }
+            let cur_h = sg.viewport.height();
+            let can_shrink = (cur_h - min_group_h).max(0);
+            let cut = excess.min(can_shrink);
+            if cut > 0 {
+                sg.viewport.bottom -= cut;
+                shrunk_by[gi] = cut;
+                excess -= cut;
+            }
+        }
+        // 将每个被压低的滚动组之后的所有固定项与后续滚动组同步上移
+        let mut cumulative_shift = 0i32;
+        let mut group_old_bottoms: Vec<i32> = Vec::with_capacity(scroll_groups.len());
+        for (gi, sg) in scroll_groups.iter_mut().enumerate() {
+            let old_bottom = sg.viewport.bottom + shrunk_by[gi];
+            group_old_bottoms.push(old_bottom);
+            if cumulative_shift > 0 {
+                sg.viewport.top -= cumulative_shift;
+                sg.viewport.bottom -= cumulative_shift;
+            }
+            cumulative_shift += shrunk_by[gi];
+        }
+        if cumulative_shift > 0 {
+            for e in &mut entries {
+                if e.scroll_group_idx.is_none() {
+                    let mut shift = 0i32;
+                    for (gi, &old_b) in group_old_bottoms.iter().enumerate() {
+                        if e.y_in_container >= old_b {
+                            shift += shrunk_by[gi];
+                        }
+                    }
+                    e.y_in_container -= shift;
+                }
+            }
+            height -= cumulative_shift;
+        }
+    }
     for sg in &mut scroll_groups {
         sg.viewport.right = width;
     }
@@ -1798,9 +1900,9 @@ pub(crate) unsafe fn show_dark_popup_menu(
     let mut pt = PointW::default();
     let _ = GetCursorPos(&mut pt);
     let work_area = query_monitor_work_area(pt);
-    let theme = DarkThemeGdi::new(owner_hwnd);
+    let theme = DarkThemeGdi::new(owner_hwnd, pt);
 
-    let Some(mut root_state) = build_popup_panel(&theme, owner_hwnd, items) else {
+    let Some(mut root_state) = build_popup_panel(&theme, owner_hwnd, items, work_area.height()) else {
         return 0;
     };
     let pos = compute_root_popup_pos(pt, root_state.width, root_state.height, work_area);

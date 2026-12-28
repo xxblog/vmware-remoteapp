@@ -9,9 +9,55 @@ use std::time::{Duration, Instant};
 
 const UTF8_BOM: &[u8; 3] = &[0xEF, 0xBB, 0xBF];
 
-/// 将字符串转义为 PowerShell 单引号字面量内部安全文本（`'` -> `''`）
+/// Windows 常见 DLL 加载失败退出码（在 `SetErrorMode` 抑制系统报错框后由子进程静默返回）
+pub(crate) const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
+pub(crate) const STATUS_ORDINAL_NOT_FOUND: i32 = 0xC000_0138u32 as i32;
+pub(crate) const STATUS_ENTRYPOINT_NOT_FOUND: i32 = 0xC000_0139u32 as i32;
+pub(crate) const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
+
+pub(crate) fn describe_dll_exit_code(code: i32) -> Option<&'static str> {
+    match code {
+        STATUS_DLL_NOT_FOUND => Some("STATUS_DLL_NOT_FOUND (0xC0000135)"),
+        STATUS_ORDINAL_NOT_FOUND => Some("STATUS_ORDINAL_NOT_FOUND (0xC0000138)"),
+        STATUS_ENTRYPOINT_NOT_FOUND => Some("STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139)"),
+        STATUS_INVALID_IMAGE_FORMAT => Some("STATUS_INVALID_IMAGE_FORMAT (0xC000007B)"),
+        _ => None,
+    }
+}
+
+/// 将字符串转义为 PowerShell 单引号字面量内部安全文本：
+/// PowerShell 5.1 词法器会将 ASCII `'` 与 4 种 Unicode 弯单引号（‘ ’ ‚ ‛）同等视为单引号定界符，必须一并双写转义。
 pub(crate) fn ps_single_quote_escape(raw: &str) -> String {
-    raw.replace('\'', "''")
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 优先从 `%SystemRoot%\System32\<rel>` 定位 Windows 系统内置工具（抗用户 PATH 受损），找不到再回退裸名
+pub(crate) fn system32_tool_path(rel_path: &str) -> std::path::PathBuf {
+    let windir = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidate = std::path::PathBuf::from(windir)
+        .join("System32")
+        .join(rel_path);
+    if candidate.is_file() {
+        candidate
+    } else {
+        std::path::PathBuf::from(
+            Path::new(rel_path)
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(rel_path)),
+        )
+    }
 }
 
 /// 将 UTF-8 文本带 BOM 一次性预分配写盘（确保 Win7 PowerShell 2.0 ~ Win11 均正确识别中文）
@@ -93,11 +139,16 @@ pub(crate) fn run_cmd_with_timeout(
 
     let out_bytes = t_out.join().unwrap_or_default();
     let err_bytes = t_err.join().unwrap_or_default();
-    Ok((
-        status.success(),
-        win_api::decode_windows_bytes(&out_bytes),
-        win_api::decode_windows_bytes(&err_bytes),
-    ))
+    let stdout = win_api::decode_windows_bytes(&out_bytes);
+    let mut stderr = win_api::decode_windows_bytes(&err_bytes);
+    if !status.success() && stdout.trim().is_empty() && stderr.trim().is_empty() {
+        if let Some(code) = status.code() {
+            if let Some(tag) = describe_dll_exit_code(code) {
+                stderr = format!("Process failed to load required DLL ({})", tag);
+            }
+        }
+    }
+    Ok((status.success(), stdout, stderr))
 }
 
 /// 将脚本文本写入临时 UTF-8 BOM `.ps1` 文件、以隐藏窗口无配置方式执行并自动清理临时文件
@@ -113,7 +164,7 @@ pub(crate) fn run_temp_ps1(
     ));
     write_utf8_bom_file(&tmp_ps, script)?;
 
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(system32_tool_path(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -137,6 +188,10 @@ mod tests {
     #[test]
     fn test_ps_escape_and_error_formatting() {
         assert_eq!(ps_single_quote_escape(r"C:\User's\App"), r"C:\User''s\App");
+        assert_eq!(
+            ps_single_quote_escape("Don\u{2019}t \u{2018}Stop\u{201A}\u{201B}"),
+            "Don\u{2019}\u{2019}t \u{2018}\u{2018}Stop\u{201A}\u{201A}\u{201B}\u{201B}"
+        );
         assert_eq!(format_cmd_error("  ", "\n"), "");
         assert_eq!(format_cmd_error(" out ", ""), "out");
         assert_eq!(format_cmd_error("", " err "), "err");

@@ -3,7 +3,10 @@ use crate::model::{
     is_safe_alias, CandidateScanResult, GuestCandidateApp, HealthItem, PublishedApp, VmRecord,
     VmRunState, DEFAULT_RDP_PORT,
 };
-use crate::proc_util::{format_cmd_error, ps_single_quote_escape, run_cmd_with_timeout, write_utf8_bom_file};
+use crate::proc_util::{
+    format_cmd_error, ps_single_quote_escape, run_cmd_with_timeout, system32_tool_path,
+    write_utf8_bom_file,
+};
 use crate::win_api;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -14,7 +17,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use winreg::enums::*;
@@ -185,50 +188,265 @@ pub fn normalize_vmx_key(path: &str) -> String {
     out
 }
 
-fn classify_vmrun_driver(path: &str) -> &'static str {
-    let low = path.to_ascii_lowercase();
-    if low.contains("player") && !low.contains("workstation") {
-        "player"
-    } else {
-        "ws"
+/// 根据 `vmrun.exe` 所在目录与宿主机实际安装产品判定驱动类型（解决 Player + 独立 VMware VIX 误传 `-T ws` 失败问题）
+fn resolve_vmrun_driver_with_host(
+    vmrun_path: &Path,
+    host_has_workstation: bool,
+    host_has_player: bool,
+) -> &'static str {
+    if let Some(dir) = vmrun_path.parent() {
+        if dir.join("vmware.exe").is_file() {
+            return "ws";
+        }
+        if dir.join("vmplayer.exe").is_file() {
+            return "player";
+        }
+    }
+    let low = vmrun_path.to_string_lossy().to_ascii_lowercase();
+    if low.contains("player") {
+        return "player";
+    }
+    if low.contains("vix") {
+        if host_has_workstation {
+            return "ws";
+        }
+        if host_has_player {
+            return "player";
+        }
+    }
+    if host_has_player && !host_has_workstation {
+        return "player";
+    }
+    "ws"
+}
+
+fn dir_has_vix_runtime(dir: &Path) -> bool {
+    dir.join("vix.dll").is_file()
+        || dir.join("vixAllProducts.dll").is_file()
+        || dir.join("VixAllProductsDyn.dll").is_file()
+        || dir.join("Vix64AllProductsDyn.dll").is_file()
+}
+
+fn push_unique_existing_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: PathBuf) {
+    if !dir.is_dir() {
+        return;
+    }
+    let key = normalize_vmx_key(&dir.to_string_lossy());
+    if !key.is_empty() && seen.insert(key) {
+        out.push(dir);
     }
 }
 
-/// 自动定位宿主机上的 `vmrun.exe` 与对应驱动类型（支持 Workstation 与 Player）
+fn collect_program_files_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(val) = std::env::var(env_key) {
+            push_unique_existing_dir(&mut roots, &mut seen, PathBuf::from(val.trim()));
+        }
+    }
+    for fallback in [r"C:\Program Files (x86)", r"C:\Program Files"] {
+        push_unique_existing_dir(&mut roots, &mut seen, PathBuf::from(fallback));
+    }
+    roots
+}
+
+/// 缓存本机注册表与系统默认目录中的 VIX 搜索目录（避免高频调用 `vmrun_base_cmd` 时每次反复读 6 个 HKLM 注册表键）
+fn cached_system_vix_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        const VIX_REG_KEYS: &[&str] = &[
+            r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware VIX",
+            r"SOFTWARE\VMware, Inc.\VMware VIX",
+            r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation",
+            r"SOFTWARE\VMware, Inc.\VMware Workstation",
+            r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Player",
+            r"SOFTWARE\VMware, Inc.\VMware Player",
+        ];
+        for reg in VIX_REG_KEYS {
+            if let Ok(key) = hklm.open_subkey_with_flags(reg, KEY_READ) {
+                if let Ok(dir) = key.get_value::<String, _>("InstallPath") {
+                    push_unique_existing_dir(&mut dirs, &mut seen, PathBuf::from(dir.trim()));
+                }
+            }
+        }
+        for pf in collect_program_files_roots() {
+            for sub in [
+                r"VMware\VMware VIX",
+                r"VMware\VMware Workstation",
+                r"VMware\VMware Player",
+            ] {
+                push_unique_existing_dir(&mut dirs, &mut seen, pf.join(sub));
+            }
+        }
+        dirs
+    })
+}
+
+fn collect_vix_search_dirs(vmrun_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(d) = vmrun_dir {
+        push_unique_existing_dir(&mut dirs, &mut seen, d.to_path_buf());
+        push_unique_existing_dir(&mut dirs, &mut seen, d.join("VIX"));
+        if let Some(parent) = d.parent() {
+            push_unique_existing_dir(&mut dirs, &mut seen, parent.join("VMware VIX"));
+            push_unique_existing_dir(&mut dirs, &mut seen, parent.join("VMware Workstation"));
+            push_unique_existing_dir(&mut dirs, &mut seen, parent.join("VMware Player"));
+        }
+    }
+    for d in cached_system_vix_dirs() {
+        push_unique_existing_dir(&mut dirs, &mut seen, d.clone());
+    }
+    dirs
+}
+
+fn any_system_path_has_vix_runtime() -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|d| dir_has_vix_runtime(&d))
+}
+
+fn vix_missing_warning_text() -> String {
+    tr(
+        "检测到 vmrun.exe 缺少运行库 vix.dll（常见于精简版 VMware 或 VMware Player 未安装 VIX）。请换用完整版 VMware Workstation，或单独安装官方 VMware VIX 组件后重试。",
+        "vmrun.exe is missing vix.dll (common in stripped/lite VMware builds or VMware Player without VIX). Please install full VMware Workstation or the official VMware VIX package.",
+    )
+    .to_string()
+}
+
+/// 检查定位到的 `vmrun.exe` 在同目录、关联 VIX 目录及系统 PATH 中能否找到 `vix.dll` / `vixAllProducts*.dll`
+pub fn check_vmrun_vix_warning(vmrun_path: &str) -> Option<String> {
+    let p = Path::new(vmrun_path.trim());
+    if !p.is_file() {
+        return None;
+    }
+    let search_dirs = collect_vix_search_dirs(p.parent());
+    if search_dirs.iter().any(|d| dir_has_vix_runtime(d)) || any_system_path_has_vix_runtime() {
+        return None;
+    }
+    Some(vix_missing_warning_text())
+}
+
+fn detect_host_vmware_products() -> (bool, bool) {
+    let mut has_ws = false;
+    let mut has_player = false;
+    for dir in cached_system_vix_dirs() {
+        if dir.join("vmware.exe").is_file() {
+            has_ws = true;
+        }
+        if dir.join("vmplayer.exe").is_file() {
+            has_player = true;
+        }
+    }
+    for dir in win_api::list_running_vmware_install_dirs() {
+        if dir.join("vmware.exe").is_file() {
+            has_ws = true;
+        }
+        if dir.join("vmplayer.exe").is_file() {
+            has_player = true;
+        }
+    }
+    (has_ws, has_player)
+}
+
+/// 纯函数：从候选 `(vmrun_path, driver)` 列表中优先挑选同目录带 `vix.dll` 的完整安装
+fn pick_best_vmrun_candidate(
+    candidates: Vec<(PathBuf, &'static str)>,
+) -> Option<(String, &'static str)> {
+    let mut fallback: Option<(String, &'static str)> = None;
+    let mut seen = HashSet::new();
+    for (p, drv) in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        let s = p.to_string_lossy().to_string();
+        let key = normalize_vmx_key(&s);
+        if !seen.insert(key) {
+            continue;
+        }
+        if p.parent().map(dir_has_vix_runtime).unwrap_or(false) {
+            return Some((s, drv));
+        }
+        if fallback.is_none() {
+            fallback = Some((s, drv));
+        }
+    }
+    fallback
+}
+
+/// 自动定位宿主机上的 `vmrun.exe` 与对应驱动类型（支持 Workstation、Player、独立 VIX、App Paths、PATH 及运行中绿色版目录）
 pub fn locate_vmrun_with_type(custom_path: &str) -> Option<(String, &'static str)> {
+    let (host_has_ws, host_has_player) = detect_host_vmware_products();
     let custom = custom_path.trim();
     if !custom.is_empty() && Path::new(custom).exists() {
-        return Some((custom.to_string(), classify_vmrun_driver(custom)));
+        let drv = resolve_vmrun_driver_with_host(Path::new(custom), host_has_ws, host_has_player);
+        return Some((custom.to_string(), drv));
     }
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut push_candidate = |p: PathBuf| {
+        let drv = resolve_vmrun_driver_with_host(&p, host_has_ws, host_has_player);
+        candidates.push((p, drv));
+    };
+
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    const REG_CANDIDATES: &[(&str, &str)] = &[
-        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation", "ws"),
-        (r"SOFTWARE\VMware, Inc.\VMware Workstation", "ws"),
-        (r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Player", "player"),
-        (r"SOFTWARE\VMware, Inc.\VMware Player", "player"),
+    const REG_CANDIDATES: &[&str] = &[
+        r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation",
+        r"SOFTWARE\VMware, Inc.\VMware Workstation",
+        r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Player",
+        r"SOFTWARE\VMware, Inc.\VMware Player",
+        r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware VIX",
+        r"SOFTWARE\VMware, Inc.\VMware VIX",
     ];
-    for &(reg, driver) in REG_CANDIDATES {
+    for reg in REG_CANDIDATES {
         if let Ok(key) = hklm.open_subkey_with_flags(reg, KEY_READ) {
             if let Ok(dir) = key.get_value::<String, _>("InstallPath") {
-                let p = Path::new(&dir).join("vmrun.exe");
-                if p.exists() {
-                    return Some((p.to_string_lossy().to_string(), driver));
+                push_candidate(Path::new(dir.trim()).join("vmrun.exe"));
+            }
+        }
+    }
+    // 兼容部分绿色/精简版 VMware 仅写入 App Paths 键的场景
+    const APP_PATH_KEYS: &[&str] = &[
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vmware.exe",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vmplayer.exe",
+    ];
+    for reg in APP_PATH_KEYS {
+        if let Ok(key) = hklm.open_subkey_with_flags(reg, KEY_READ) {
+            if let Ok(exe_str) = key.get_value::<String, _>("") {
+                let cleaned = exe_str.trim().trim_matches('"');
+                if let Some(dir) = Path::new(cleaned).parent() {
+                    push_candidate(dir.join("vmrun.exe"));
                 }
             }
         }
     }
-    const DEFAULT_PATHS: &[(&str, &str)] = &[
-        (r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe", "ws"),
-        (r"C:\Program Files\VMware\VMware Workstation\vmrun.exe", "ws"),
-        (r"C:\Program Files (x86)\VMware\VMware Player\vmrun.exe", "player"),
-        (r"C:\Program Files\VMware\VMware Player\vmrun.exe", "player"),
-    ];
-    for &(p, driver) in DEFAULT_PATHS {
-        if Path::new(p).exists() {
-            return Some((p.to_string(), driver));
+    // 兼容运行中的绿色版 / 非默认盘 VMware
+    for dir in win_api::list_running_vmware_install_dirs() {
+        push_candidate(dir.join("vmrun.exe"));
+    }
+    for pf in collect_program_files_roots() {
+        for sub in [
+            r"VMware\VMware Workstation\vmrun.exe",
+            r"VMware\VMware Player\vmrun.exe",
+            r"VMware\VMware VIX\vmrun.exe",
+        ] {
+            push_candidate(pf.join(sub));
         }
     }
-    None
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let cand = dir.join("vmrun.exe");
+            if cand.is_file() {
+                push_candidate(cand);
+            }
+        }
+    }
+    pick_best_vmrun_candidate(candidates)
 }
 
 /// 自动定位本机 VMware Workstation (`vmware.exe`) 或 Player (`vmplayer.exe`) 图形客户端
@@ -343,7 +561,40 @@ pub fn open_vm_in_vmware_gui(
 fn vmrun_base_cmd(vmrun: &str, drv: &str) -> Command {
     let mut cmd = Command::new(vmrun);
     cmd.args(["-T", drv]).creation_flags(win_api::CREATE_NO_WINDOW);
+    let vmrun_dir = Path::new(vmrun).parent();
+    if let Some(dir) = vmrun_dir {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+    // 将 vmrun 所在目录与本机 VMware VIX 目录前置注入子进程 PATH，防止绿色/精简/跨目录安装找不到 vix.dll
+    let mut extra_dirs = collect_vix_search_dirs(vmrun_dir);
+    if !extra_dirs.is_empty() {
+        if let Some(existing) = std::env::var_os("PATH") {
+            extra_dirs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(extra_dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
     cmd
+}
+
+fn format_vmrun_error(vmrun: &str, stdout: &str, stderr: &str) -> String {
+    let raw = format_cmd_error(stdout, stderr);
+    let is_dll_missing = raw.contains("STATUS_DLL_NOT_FOUND")
+        || raw.contains("0xC0000135")
+        || raw.contains("STATUS_INVALID_IMAGE_FORMAT")
+        || raw.contains("0xC000007B");
+    if is_dll_missing {
+        return vix_missing_warning_text();
+    }
+    if raw.is_empty() {
+        if let Some(warn) = check_vmrun_vix_warning(vmrun) {
+            return warn;
+        }
+    }
+    raw
 }
 
 fn vmrun_guest_cmd(vmrun: &str, drv: &str, vm: &VmRecord) -> Command {
@@ -587,22 +838,32 @@ $allowEnabled=($allowAppsOk -and ($null -eq $allowCfg.fDisabledAllowList -or $al
 [void]$items.Add(@{{key='reg';title='RemoteApp 白名单注册表';level=$(if($allowEnabled){{'ok'}}else{{'warn'}});detail=$(if($allowEnabled){{'TSAppAllowList\Applications 结构正常且已启用'}}else{{'尚未初始化或白名单未开启，点击一键修复自动配置'}})}})
 $fwOk=$false
 if(Get-Command 'Get-NetFirewallRule' -ErrorAction SilentlyContinue){{
-$rules=Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue
+$portStr='{port}'
+$pfs=Get-NetFirewallPortFilter -ErrorAction SilentlyContinue|Where-Object{{($_.Protocol -eq 'TCP' -or $_.Protocol -eq 'Any') -and (@($_.LocalPort) -contains $portStr -or @($_.LocalPort) -contains 'Any')}}
+if($pfs){{
+$rules=$pfs|Get-NetFirewallRule -ErrorAction SilentlyContinue|Where-Object{{$_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True'}}
 foreach($r in $rules){{
-$pf=$r|Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-if($pf -and ($pf.Protocol -eq 'TCP' -or $pf.Protocol -eq 'Any')){{
-$portHit=$false
-foreach($lp in @($pf.LocalPort)){{if("$lp" -eq '{port}' -or "$lp" -eq 'Any'){{$portHit=$true;break}}}}
-if($portHit){{
 $af=$r|Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
 $prog=if($af -and $af.Program){{"$($af.Program)"}}else{{'Any'}}
 if($prog -eq 'Any' -or $prog -match '(?i)svchost\.exe$|\\System$|^System$'){{$fwOk=$true;break}}
 }}
 }}
-}}
 }}else{{
+try{{
+$fwPol=New-Object -ComObject HNetCfg.FwPolicy2
+foreach($r in $fwPol.Rules){{
+if($r.Enabled -and $r.Direction -eq 1 -and $r.Action -eq 1 -and ($r.Protocol -eq 6 -or $r.Protocol -eq 256)){{
+$lp="$($r.LocalPorts)"
+if($lp -eq '*' -or $lp -eq 'Any' -or ($lp -split ','|ForEach-Object{{$_.Trim()}}) -contains '{port}'){{
+$prog="$($r.ApplicationName)"
+if(!$prog -or $prog -match '(?i)svchost\.exe$|\\System$|^System$'){{$fwOk=$true;break}}
+}}
+}}
+}}
+}}catch{{
 $ruleTxt=(netsh advfirewall firewall show rule name="VMware-RemoteApp-RDP" verbose 2>&1) -join "`n"
-if($LASTEXITCODE -eq 0 -and ($ruleTxt -match '(Enabled|已启用)\s*:\s*(Yes|是)') -and ($ruleTxt -match '(Action|操作)\s*:\s*(Allow|允许)') -and ($ruleTxt -match '(LocalPort|本地端口)\s*:\s*[^\r\n]*\b{port}\b')){{$fwOk=$true}}
+if($LASTEXITCODE -eq 0 -and ($ruleTxt -match '\b{port}\b')){{$fwOk=$true}}
+}}
 }}
 [void]$items.Add(@{{key='fw';title='防火墙 TCP {port} 入站放行';level=$(if($fwOk){{'ok'}}else{{'warn'}});detail=$(if($fwOk){{'已检测到已启用的 TCP {port} 入站放行规则'}}else{{'未检测到有效的 TCP {port} 入站放行规则，一键修复可自动添加'}})}})
 Write-VmraOut $items"#,
@@ -774,6 +1035,8 @@ Add-VmraCandidate $exe.BaseName $exe.FullName '' $exe.FullName $false
 }
 }
 }
+$realDesktop=[Environment]::GetFolderPath('Desktop')
+if($realDesktop){Scan-ShortcutDir $realDesktop $false $true}
 Scan-ShortcutDir "$env:USERPROFILE\Desktop" $false $true
 Scan-ShortcutDir "$env:PUBLIC\Desktop" $false $true
 Scan-ShortcutDir "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" $false $false
@@ -922,7 +1185,7 @@ fn build_publish_apps_ps_script(
 ) -> String {
     let mut script = format!(
         "$ErrorActionPreference='Stop'\n\
-         Add-Type -AssemblyName System.Drawing\n\
+         try {{ Add-Type -AssemblyName System.Drawing }} catch {{}}\n\
          $base='{base}'\n\
          $appsRoot=Join-Path $base 'Applications'\n\
          if(-not (Test-Path -LiteralPath $base)){{New-Item -Path $base -Force|Out-Null}}\n\
@@ -1094,7 +1357,10 @@ fn ensure_vm_awake_and_get_ip_impl(
         cmd.args(["start", &vm.vmx_path, mode]);
         let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(45))?;
         if !ok {
-            return Err(format!("VMware 启动失败: {}", format_cmd_error(&stdout, &stderr)));
+            return Err(format!(
+                "VMware 启动失败: {}",
+                format_vmrun_error(&vmrun, &stdout, &stderr)
+            ));
         }
     }
 
@@ -1299,7 +1565,7 @@ pub fn vm_power_control(
         return Err(format!(
             "{}: {}",
             tr("电源操作失败", "Power action failed"),
-            format_cmd_error(&stdout, &stderr)
+            format_vmrun_error(&vmrun, &stdout, &stderr)
         ));
     }
     Ok(ok_msg.to_string())
@@ -1349,7 +1615,7 @@ fn run_guest_ps_and_fetch(
     if !ok_in {
         return Err(format!(
             "无法直通虚拟机（请确认虚拟机已开机、已安装 VMware Tools 且账号密码正确）：{}",
-            format_cmd_error(&out_in, &err_in)
+            format_vmrun_error(&vmrun, &out_in, &err_in)
         ));
     }
 
@@ -1627,7 +1893,7 @@ fn parse_arp_table(stdout: &str) -> Vec<(String, String)> {
 }
 
 fn read_host_arp_entries() -> Vec<(String, String)> {
-    let mut cmd = Command::new("arp");
+    let mut cmd = Command::new(system32_tool_path("arp.exe"));
     cmd.arg("-a").creation_flags(win_api::CREATE_NO_WINDOW);
     if let Ok((true, stdout, _)) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(4)) {
         parse_arp_table(&stdout)
@@ -1659,20 +1925,45 @@ fn arp_ip_conflicts_with_macs(
         .any(|(ip, mac)| ip == candidate_ip && !vm_macs.iter().any(|m| m == mac))
 }
 
+/// 解码 VMware 配置文件（`.vmls` / `.ini` / `.vmx`）中的 `|HH` 十六进制转义序列（如 `|22` 或 UTF-8 中文路径转义）
+fn decode_vmware_config_value(raw: &str) -> String {
+    if !raw.contains('|') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out_bytes: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out_bytes.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out_bytes.push(bytes[i]);
+        i += 1;
+    }
+    win_api::decode_windows_bytes(&out_bytes)
+}
+
 fn parse_inventory_vmls_text(text: &str) -> Vec<(String, Option<String>)> {
     let mut cfgs: HashMap<String, String> = HashMap::new();
     let mut names: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.trim().split_once('=') {
             let k = k.trim();
-            let v = v.trim().trim_matches('"');
+            let v = decode_vmware_config_value(v.trim().trim_matches('"'));
             if v.is_empty() {
                 continue;
             }
             if let Some(p) = k.strip_suffix(".config") {
-                cfgs.insert(p.to_string(), v.to_string());
+                cfgs.insert(p.to_string(), v);
             } else if let Some(p) = k.strip_suffix(".displayName") {
-                names.insert(p.to_string(), v.to_string());
+                names.insert(p.to_string(), v);
             }
         }
     }
@@ -1688,11 +1979,13 @@ fn parse_preferences_ini_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.starts_with("pref.mruVM") && l.contains(".filename") {
+        let is_mru = l.starts_with("pref.mruVM") && l.contains(".filename");
+        let is_opened = l.starts_with("pref.openedObj") && l.contains(".file");
+        if is_mru || is_opened {
             if let Some((_, v)) = l.split_once('=') {
-                let vmx = v.trim().trim_matches('"');
+                let vmx = decode_vmware_config_value(v.trim().trim_matches('"'));
                 if vmx.len() >= 4 && vmx[vmx.len() - 4..].eq_ignore_ascii_case(".vmx") {
-                    out.push(vmx.to_string());
+                    out.push(vmx);
                 }
             }
         }
@@ -1801,12 +2094,28 @@ mod tests {
         assert_eq!(reuse, r"c:\vm\a.vmx");
 
         assert_eq!(
-            classify_vmrun_driver(r"C:\Program Files (x86)\VMware\VMware Player\vmrun.exe"),
+            resolve_vmrun_driver_with_host(
+                Path::new(r"C:\Program Files (x86)\VMware\VMware Player\vmrun.exe"),
+                false,
+                true
+            ),
             "player"
         );
         assert_eq!(
-            classify_vmrun_driver(r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe"),
+            resolve_vmrun_driver_with_host(
+                Path::new(r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe"),
+                true,
+                false
+            ),
             "ws"
+        );
+        assert_eq!(
+            resolve_vmrun_driver_with_host(
+                Path::new(r"C:\Program Files (x86)\VMware\VMware VIX\vmrun.exe"),
+                false,
+                true
+            ),
+            "player"
         );
 
         assert_eq!(
@@ -2169,5 +2478,72 @@ Interface: 192.168.184.1 --- 0x13
             let k = format!("{}|{}", it.path.to_lowercase(), it.cmdline.trim().to_lowercase());
             assert!(uniq.insert(k), "不应存在重复的扫描候选: {}", it.path);
         }
+    }
+
+    #[test]
+    fn test_vix_runtime_candidate_selection_and_error_hint() {
+        let root = std::env::temp_dir().join(format!(
+            "vmra_vix_test_{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        let stripped_dir = root.join("VMware_Lite");
+        let full_dir = root.join("VMware_Full");
+        fs::create_dir_all(&stripped_dir).unwrap();
+        fs::create_dir_all(&full_dir).unwrap();
+
+        let lite_vmrun = stripped_dir.join("vmrun.exe");
+        let full_vmrun = full_dir.join("vmrun.exe");
+        fs::write(&lite_vmrun, b"MZ").unwrap();
+        fs::write(&full_vmrun, b"MZ").unwrap();
+        fs::write(full_dir.join("vix.dll"), b"MZ").unwrap();
+
+        // 候选列表中残缺版在前、完整版在后时，应优先选中带 vix.dll 的完整版
+        let picked = pick_best_vmrun_candidate(vec![
+            (lite_vmrun.clone(), "ws"),
+            (full_vmrun.clone(), "ws"),
+        ])
+        .expect("应找到可用 vmrun");
+        assert_eq!(picked.0, full_vmrun.to_string_lossy());
+
+        // 仅有残缺版时仍应返回该路径，以便向用户给出精准缺 vix.dll 诊断而非误报未安装
+        let picked_lite = pick_best_vmrun_candidate(vec![(lite_vmrun.clone(), "ws")])
+            .expect("仅有残缺版时也应回退返回路径");
+        assert_eq!(picked_lite.0, lite_vmrun.to_string_lossy());
+
+        // DLL 加载失败退出码应转为可读的 vix.dll 诊断提示
+        let hint = format_vmrun_error(
+            &lite_vmrun.to_string_lossy(),
+            "",
+            "Process failed to load required DLL (STATUS_DLL_NOT_FOUND (0xC0000135))",
+        );
+        assert!(hint.contains("vix.dll"));
+
+        // 独立 VMware VIX 目录下包含 Vix64AllProductsDyn.dll 应识别为完整运行库，且在纯 Player 宿主机上判定为 player
+        let vix_dir = root.join("VMware VIX");
+        fs::create_dir_all(&vix_dir).unwrap();
+        let vix_vmrun = vix_dir.join("vmrun.exe");
+        fs::write(&vix_vmrun, b"MZ").unwrap();
+        fs::write(vix_dir.join("Vix64AllProductsDyn.dll"), b"MZ").unwrap();
+        assert!(dir_has_vix_runtime(&vix_dir));
+        assert_eq!(resolve_vmrun_driver_with_host(&vix_vmrun, false, true), "player");
+        assert_eq!(resolve_vmrun_driver_with_host(&vix_vmrun, true, true), "ws");
+        assert_eq!(
+            resolve_vmrun_driver_with_host(
+                Path::new(r"C:\Program Files (x86)\VMware\VMware Workstation 17 Player\vmrun.exe"),
+                false,
+                false
+            ),
+            "player"
+        );
+
+        // VMware |HH 十六进制中文路径解码与 pref.openedObj 解析
+        assert_eq!(
+            decode_vmware_config_value(r"D:\VMs\|e6|b5|8b|e8|af|95\Win10.vmx"),
+            r"D:\VMs\测试\Win10.vmx"
+        );
+        let opened = parse_preferences_ini_text("pref.openedObj0.file = \"E:\\VM\\old.vmx\"\n");
+        assert_eq!(opened, vec![r"E:\VM\old.vmx"]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1062,6 +1062,7 @@ fn ui_vmrun_path_card(
                 .color(CmdPalette::TEXT_3),
             );
             ui.add_space(6.0);
+            let has_vix_warn = app.cached_vmrun_warning.is_some();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dr, _) =
@@ -1069,7 +1070,7 @@ fn ui_vmrun_path_card(
                 ui.painter().circle_filled(
                     dr.center(),
                     2.8,
-                    if app.cached_vmrun_detect.is_some() {
+                    if app.cached_vmrun_detect.is_some() && !has_vix_warn {
                         CmdPalette::GREEN
                     } else {
                         CmdPalette::AMBER
@@ -1095,7 +1096,7 @@ fn ui_vmrun_path_card(
                         egui::RichText::new(status)
                             .monospace()
                             .size(11.0)
-                            .color(if app.cached_vmrun_detect.is_some() {
+                            .color(if app.cached_vmrun_detect.is_some() && !has_vix_warn {
                                 CmdPalette::TEXT_2
                             } else {
                                 CmdPalette::AMBER
@@ -1104,6 +1105,17 @@ fn ui_vmrun_path_card(
                     .truncate(),
                 );
             });
+            if let Some(ref warn) = app.cached_vmrun_warning {
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(warn)
+                            .size(11.5)
+                            .color(CmdPalette::AMBER),
+                    )
+                    .wrap(),
+                );
+            }
 
             if show_vmrun_edit {
                 ui.add_space(10.0);

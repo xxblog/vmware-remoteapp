@@ -373,9 +373,12 @@ pub fn update_staging_dir() -> PathBuf {
     stable_bin_dir_from(root_dir_cached())
 }
 
+const STORE_IO_MUTEX_NAME: &str = r"Local\VMwareRemoteAppStudio_StoreIO";
+const STORE_IO_MUTEX_TIMEOUT_MS: u32 = 5_000;
+
 /// 同步当前可执行文件到固定稳定目录（`%APPDATA%\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe`）
 /// - 自动处理高版本升级热替换、防旧版降级覆盖、同版更新识别；
-/// - `target\debug\` 开发调试运行或设置 `VMRA_NO_MIRROR=1` 时自动跳过，避免干扰本地开发调试。
+/// - `target\debug\` 开发调试运行、设置 `VMRA_NO_MIRROR=1` 或同目录存在自定义 `opengl32.dll`（Mesa 软渲染自救）时自动跳过。
 pub fn sync_stable_runtime_mirror() -> MirrorSyncOutcome {
     let Ok(cur_exe) = std::env::current_exe() else {
         return MirrorSyncOutcome::FallbackCurrent(PathBuf::new());
@@ -385,6 +388,14 @@ pub fn sync_stable_runtime_mirror() -> MirrorSyncOutcome {
     }
     let norm_cur = normalize_path_cmp_key(&cur_exe);
     if norm_cur.contains(r"\target\debug\") {
+        return MirrorSyncOutcome::FallbackCurrent(cur_exe);
+    }
+    // 若用户在 exe 同目录放置了软件渲染 opengl32.dll（如 Mesa），保留原地运行使其生效
+    if cur_exe
+        .parent()
+        .map(|d| d.join("opengl32.dll").is_file())
+        .unwrap_or(false)
+    {
         return MirrorSyncOutcome::FallbackCurrent(cur_exe);
     }
     sync_mirror_with_paths(&cur_exe, root_dir_cached(), env!("CARGO_PKG_VERSION"))
@@ -824,7 +835,22 @@ fn load_store_from_path(path: &Path) -> StoreLoadOutcome {
 }
 
 pub fn save_store(store: &AppStore) -> Result<(), String> {
+    let _proc_lock = win_api::NamedMutexLock::acquire(STORE_IO_MUTEX_NAME, STORE_IO_MUTEX_TIMEOUT_MS);
     save_store_to_path(store, &root_dir_cached().join("store.json"))
+}
+
+/// 在跨进程互斥锁保护下执行「读取最新配置 -> 就地修改 -> 原子写回」，防止桌面快捷方式与主程序并发覆写 `store.json`
+pub fn update_store_locked<F>(mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut AppStore) -> bool,
+{
+    let _proc_lock = win_api::NamedMutexLock::acquire(STORE_IO_MUTEX_NAME, STORE_IO_MUTEX_TIMEOUT_MS);
+    let path = root_dir_cached().join("store.json");
+    let mut store = load_store_from_path(&path).store;
+    if mutate(&mut store) {
+        save_store_to_path(&store, &path)?;
+    }
+    Ok(())
 }
 
 fn save_store_to_path(store: &AppStore, path: &Path) -> Result<(), String> {

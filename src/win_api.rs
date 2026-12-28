@@ -33,6 +33,7 @@ pub(crate) mod ffi {
     pub(crate) const WM_TRAY_FORCE_EXIT: u32 = WM_APP + 4;
     pub(crate) const WM_TRAY_REFRESH_ICON: u32 = WM_APP + 5;
     pub(crate) const WM_TRAY_SETTLE_HIDDEN: u32 = WM_APP + 6;
+    pub(crate) const WM_TRAY_SHOW_MAIN: u32 = WM_APP + 7;
 
     pub(crate) const WS_POPUP: u32 = 0x8000_0000;
     pub(crate) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -224,6 +225,12 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 const PAGE_READONLY: u32 = 0x02;
 const FILE_MAP_READ: u32 = 0x0004;
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_SETFOREGROUND: u32 = 0x0001_0000;
 
 // COM IFileOpenDialog 常量（来自 Windows SDK ShObjIdl_core.h）
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
@@ -396,6 +403,18 @@ extern "system" {
     fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
     fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn ChangeWindowMessageFilterEx(
+        hwnd: *mut c_void,
+        message: u32,
+        action: u32,
+        p_change_filter_struct: *mut c_void,
+    ) -> i32;
+    fn MessageBoxW(
+        hwnd: *mut c_void,
+        lp_text: *const u16,
+        lp_caption: *const u16,
+        u_type: u32,
+    ) -> i32;
 }
 
 #[link(name = "iphlpapi")]
@@ -440,6 +459,7 @@ struct ProcessEntry32W {
 extern "system" {
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn SetErrorMode(u_mode: u32) -> u32;
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
     fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
@@ -460,6 +480,7 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> *mut c_void;
+    fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn CreateFileW(
         lp_file_name: *const u16,
@@ -623,6 +644,30 @@ pub fn get_local_hms() -> (u16, u16, u16) {
         GetLocalTime(&mut st);
     }
     (st.w_hour, st.w_minute, st.w_second)
+}
+
+/// 抑制 Windows 致命系统弹窗（如子进程 `vmrun.exe` 缺失 `vix.dll` 时的模态报错框）；
+/// 子进程会自动继承该错误模式，改为返回标准退出码（如 `0xC0000135`）供应用内给出清晰诊断。
+pub fn suppress_critical_error_dialogs() {
+    unsafe {
+        let _ = SetErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+        );
+    }
+}
+
+/// 弹出 Windows 原生错误提示框（用于无控制台 GUI 程序启动失败或严重崩溃时兜底提示，杜绝双击毫无反应）
+pub fn show_error_message_box(title: &str, message: &str) {
+    let title_w = to_wide_null(OsStr::new(title));
+    let msg_w = to_wide_null(OsStr::new(message));
+    unsafe {
+        let _ = MessageBoxW(
+            ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
 }
 
 /// 读取当前 Windows 用户的默认 UI 语言 ID（如 `0x0804` 中文、`0x0409` 英文）
@@ -925,22 +970,30 @@ pub fn get_desktop_dir() -> Result<PathBuf, String> {
         .map_err(|_| "无法定位当前用户的桌面目录".to_string())
 }
 
-/// Windows 原生原子替换写盘（MoveFileExW + REPLACE_EXISTING + WRITE_THROUGH）
+/// Windows 原生原子替换写盘（MoveFileExW + REPLACE_EXISTING + WRITE_THROUGH，带 3 次短退避防杀软瞬时锁）
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     let src_w = to_wide_null(src.as_os_str());
     let dst_w = to_wide_null(dst.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(format!("原子保存文件失败 (错误码 {})", code));
+    let mut last_code: u32 = 0;
+    for attempt in 0..3 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_code = unsafe { GetLastError() };
+        if attempt < 2 && matches!(last_code, 5 | 32 | 33) {
+            std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+        } else {
+            break;
+        }
     }
-    Ok(())
+    Err(format!("原子保存文件失败 (错误码 {})", last_code))
 }
 
 /// 智能解码 Windows 文本/命令输出字节（兼容 UTF-16 LE BOM、UTF-8 与系统默认 ANSI/GBK）
@@ -1198,15 +1251,134 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// 检测到已有主程序实例时，将已有窗口（含隐藏在系统托盘中的窗口）还原并拉到前台聚焦；找到并唤醒返回 `true`
-pub fn activate_existing_window_by_title(title: &str) -> bool {
-    let wide = to_wide_null(OsStr::new(title));
+/// 跨进程命名互斥锁守卫（用于保护 `store.json` 在主程序与并行桌面快捷方式之间的读-改-写原子性）
+pub struct NamedMutexLock {
+    handle: *mut c_void,
+    locked: bool,
+}
+
+impl NamedMutexLock {
+    /// 获取并等待跨进程命名互斥锁（最长等待 `timeout_ms` 毫秒，支持 WAIT_ABANDONED 恢复）
+    pub fn acquire(name: &str, timeout_ms: u32) -> Self {
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
+        let wide = to_wide_null(OsStr::new(name));
+        unsafe {
+            let handle = CreateMutexW(ptr::null_mut(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return Self {
+                    handle: ptr::null_mut(),
+                    locked: false,
+                };
+            }
+            let wait_res = WaitForSingleObject(handle, timeout_ms);
+            let locked = wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED;
+            Self { handle, locked }
+        }
+    }
+}
+
+impl Drop for NamedMutexLock {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                if self.locked {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+            self.locked = false;
+        }
+    }
+}
+
+/// 在管理员提权运行场景下，显式放行低权限进程（如 `explorer.exe` 的 `TaskbarCreated` 或普通权限二次唤醒）消息
+pub fn allow_window_message_uipi(hwnd: *mut c_void, msg: u32) {
+    const MSGFLT_ALLOW: u32 = 1;
+    if !hwnd.is_null() && msg != 0 {
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut());
+        }
+    }
+}
+
+fn current_process_exe_file_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "vmware-remoteapp.exe".to_string())
+}
+
+struct OwnWindowFindCtx {
+    target_title: String,
+    expected_exe: String,
+    found_hwnd: *mut c_void,
+}
+
+unsafe extern "system" fn enum_own_main_window_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut OwnWindowFindCtx);
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 || len > 512 {
+        return 1;
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if got <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&buf[..got as usize]);
+    if title != ctx.target_title {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+        return 1;
+    }
+    let is_own = process_image_file_name(pid)
+        .map(|n| {
+            n.eq_ignore_ascii_case(&ctx.expected_exe)
+                || n.eq_ignore_ascii_case("vmware-remoteapp.exe")
+        })
+        .unwrap_or(false);
+    if is_own {
+        ctx.found_hwnd = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// 精准定位属于本程序进程的主窗口 HWND（校验标题 + 进程名，绝不误匹配同名资源管理器文件夹）
+fn find_own_main_window_by_title(title: &str) -> *mut c_void {
+    let mut ctx = OwnWindowFindCtx {
+        target_title: title.to_string(),
+        expected_exe: current_process_exe_file_name(),
+        found_hwnd: ptr::null_mut(),
+    };
     unsafe {
-        let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
-        if !hwnd.is_null() {
-            show_and_focus_hwnd(hwnd as isize);
+        let _ = EnumWindows(
+            enum_own_main_window_proc,
+            (&mut ctx as *mut OwnWindowFindCtx) as isize,
+        );
+    }
+    ctx.found_hwnd
+}
+
+/// 检测到已有主程序实例时，优先通过专属托盘窗口消息精准唤醒，再按标题+进程名匹配主窗口（绝不被同名文件夹截胡）
+pub fn activate_existing_window_by_title(title: &str, tray_class_name: &str) -> bool {
+    let tray_class_w = to_wide_null(OsStr::new(tray_class_name));
+    unsafe {
+        let tray_hwnd = FindWindowW(tray_class_w.as_ptr(), ptr::null());
+        if !tray_hwnd.is_null() {
+            post_message_raw(tray_hwnd, ffi::WM_TRAY_SHOW_MAIN, 0, 0);
             return true;
         }
+    }
+    let hwnd = find_own_main_window_by_title(title);
+    if !hwnd.is_null() {
+        show_and_focus_hwnd(hwnd as isize);
+        return true;
     }
     false
 }
@@ -1267,13 +1439,10 @@ pub fn request_existing_instance_exit(main_title: &str, tray_class_name: &str) -
             signaled = true;
         }
     }
-    let title_w = to_wide_null(OsStr::new(main_title));
-    unsafe {
-        let main_hwnd = FindWindowW(ptr::null(), title_w.as_ptr());
-        if !main_hwnd.is_null() {
-            post_message_raw(main_hwnd, WM_CLOSE, 0, 0);
-            signaled = true;
-        }
+    let main_hwnd = find_own_main_window_by_title(main_title);
+    if !main_hwnd.is_null() {
+        post_message_raw(main_hwnd, WM_CLOSE, 0, 0);
+        signaled = true;
     }
     signaled
 }
@@ -1831,6 +2000,76 @@ pub fn list_vmware_vmx_pids() -> Vec<u32> {
     pids.sort_unstable();
     pids.dedup();
     pids
+}
+
+/// 读取运行中的 `vmware.exe` / `vmplayer.exe` / `vmware-vmx*.exe` 进程所在目录列表（帮助绿色版/非 C 盘精简版自动找到安装目录）
+pub fn list_running_vmware_install_dirs() -> Vec<PathBuf> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+            return dirs;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let nul = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+                let is_vmware = name.eq_ignore_ascii_case("vmware.exe")
+                    || name.eq_ignore_ascii_case("vmplayer.exe")
+                    || is_vmware_vmx_exe_name(&name);
+                if is_vmware && entry.th32_process_id != 0 {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id);
+                    if !h.is_null() {
+                        let mut buf = vec![0u16; 520];
+                        let mut sz = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz) != 0 && sz > 0
+                        {
+                            let full = String::from_utf16_lossy(&buf[..sz as usize]);
+                            if let Some(dir) = Path::new(&full).parent() {
+                                let k = dir.to_string_lossy().to_ascii_lowercase();
+                                if seen.insert(k) {
+                                    dirs.push(dir.to_path_buf());
+                                }
+                                if let Some(parent) = dir.parent() {
+                                    let pk = parent.to_string_lossy().to_ascii_lowercase();
+                                    if seen.insert(pk) {
+                                        dirs.push(parent.to_path_buf());
+                                    }
+                                }
+                            }
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    dirs
 }
 
 /// 剥离 VMware Workstation / Player 窗口标题后缀（全版本兼容含版本号与 Non-commercial 授权尾标）
