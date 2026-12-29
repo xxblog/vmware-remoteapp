@@ -2212,6 +2212,8 @@ impl VmraCompanionApp {
         self.spawn_worker(ctx, move |tx, _| {
             let mut updated_icon_aliases = Vec::new();
             let res = vmware_bridge::guest_fetch_published_apps(&custom, &vm).map(|mut apps| {
+                // 纵深防御：再次过滤任何非法别名，防止被控客户机通过注册表键名路径穿越写宿主机文件
+                apps.retain(|a| crate::model::is_safe_alias(&a.alias));
                 // 图标落盘下沉至后台线程，避免主线程同步写大量 PNG/ICO
                 for a in &mut apps {
                     if a.icon_png_b64.is_some() {

@@ -1037,17 +1037,54 @@ pub fn unique_alias(existing: &[PublishedApp], raw_name: &str) -> String {
     format!("{}_{}", base, &Uuid::new_v4().to_string()[..6])
 }
 
-/// 校验注册表别名安全性（禁止路径穿越与 PowerShell 特殊注入字符）
+/// 校验注册表别名安全性（禁止路径穿越、Windows 盘符/保留字符、控制字符与 PowerShell/RDP 注入字符）
 pub fn is_safe_alias(alias: &str) -> bool {
-    !alias.is_empty()
-        && alias.len() <= 128
-        && !alias.contains("..")
-        && !alias.chars().any(|c| {
-            matches!(
+    if alias.is_empty()
+        || alias.len() > 128
+        || alias == "."
+        || alias == ".."
+        || alias.contains("..")
+        || alias.starts_with([' ', '.'])
+        || alias.ends_with([' ', '.'])
+    {
+        return false;
+    }
+    if alias.chars().any(|c| {
+        c.is_control()
+            || matches!(
                 c,
-                '\\' | '/' | '$' | '`' | '"' | '\'' | '\r' | '\n' | '\0' | ';' | '|' | '&'
+                '\\' | '/' | ':' | '*' | '?' | '<' | '>' | '$' | '`' | '"' | '\'' | ';' | '|' | '&'
             )
-        })
+    }) {
+        return false;
+    }
+    let upper = alias.to_ascii_uppercase();
+    let stem = upper.split('.').next().unwrap_or("");
+    !matches!(
+        stem,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -1088,11 +1125,20 @@ mod tests {
     #[test]
     fn test_is_safe_alias() {
         assert!(is_safe_alias("VS_Code_2"));
+        assert!(is_safe_alias("_full_desktop"));
         assert!(is_safe_alias("微信")); // 允许旧注册表已有合法中文键读取，但不允许注入字符
         assert!(!is_safe_alias(""));
+        assert!(!is_safe_alias("."));
+        assert!(!is_safe_alias(".."));
         assert!(!is_safe_alias(r"..\Other"));
+        assert!(!is_safe_alias("../../../../Users/Public/x"));
+        assert!(!is_safe_alias("C:evil"));
+        assert!(!is_safe_alias("foo:bar"));
+        assert!(!is_safe_alias("app\r\ndrivestoredirect:s:*"));
         assert!(!is_safe_alias("app$(whoami)"));
         assert!(!is_safe_alias("a\"b"));
+        assert!(!is_safe_alias("bad."));
+        assert!(!is_safe_alias("CON"));
     }
 
     #[test]

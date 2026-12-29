@@ -931,6 +931,11 @@ Write-VmraOut @{{ok=$true;error=''}}"#,
     guest_health_check(custom_vmrun, vm)
 }
 
+fn filter_safe_published_apps(mut apps: Vec<PublishedApp>) -> Vec<PublishedApp> {
+    apps.retain(|a| is_safe_alias(&a.alias));
+    apps
+}
+
 /// 免客户端直通：读取虚拟机里已发布的 RemoteApp（含 RequiredCommandLine 与原生图标）
 pub fn guest_fetch_published_apps(
     custom_vmrun: &str,
@@ -955,7 +960,7 @@ Write-VmraOut $list"#,
         apps_reg = TS_ALLOWLIST_APPS_REG,
     );
     let raw = run_guest_ps_and_fetch(custom_vmrun, vm, &script, Duration::from_secs(60))?;
-    parse_json_array::<PublishedApp>(&raw)
+    parse_json_array::<PublishedApp>(&raw).map(filter_safe_published_apps)
 }
 
 #[derive(Deserialize)]
@@ -1273,6 +1278,32 @@ pub fn guest_publish_apps_batch(
     Ok(map_publish_outcome(apps, items))
 }
 
+/// 快速路径回退缓存 IP 的 ARP/MAC 归属核验：
+/// 若 `.vmx` 存在已知网卡 MAC，必须拒绝任何 MAC 冲突条目，并且仅在 ARP 表中明确命中本虚拟机 MAC 时才放行；
+/// 无法通过 ARP 证实归属时返回 `None`，交由慢速唤醒路径通过 VMware Tools 获取实时 IP，避免 DHCP 重分配导致连错主机。
+fn verify_quick_fallback_ip_with_arp(
+    vm_macs: &[String],
+    arp_rows: &[(String, String)],
+    last_ip: &str,
+) -> Option<String> {
+    let clean = last_ip.trim();
+    if !is_usable_guest_ipv4(clean) {
+        return None;
+    }
+    if vm_macs.is_empty() {
+        return Some(clean.to_string());
+    }
+    if arp_ip_conflicts_with_macs(vm_macs, arp_rows, clean) {
+        return None;
+    }
+    let matched_ip = lookup_ip_by_macs(vm_macs, arp_rows)?;
+    if matched_ip == clean {
+        Some(matched_ip)
+    } else {
+        None
+    }
+}
+
 /// 快速检查目标 VM 是否已在运行且 RDP 端口立即可用（核实归属防 IP 漂移错连）
 pub fn quick_check_vm_ready_ip(custom_vmrun: &str, vm: &VmRecord) -> Option<String> {
     let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)?;
@@ -1280,15 +1311,26 @@ pub fn quick_check_vm_ready_ip(custom_vmrun: &str, vm: &VmRecord) -> Option<Stri
     if !running.contains(&normalize_vmx_key(&vm.vmx_path)) {
         return None;
     }
-    if let Some(live_ip) = query_guest_ip_with_macs(&vmrun, drv, &vm.vmx_path, None) {
+    let vm_macs = read_vmx_meta(&vm.vmx_path)
+        .map(|m| m.macs)
+        .unwrap_or_default();
+    if let Some(live_ip) =
+        query_guest_ip_with_macs(&vmrun, drv, &vm.vmx_path, Some(vm_macs.as_slice()))
+    {
         if is_tcp_open(&live_ip, vm.rdp_port, 500) {
             return Some(live_ip);
         }
         return None;
     }
-    // Tools 暂未返回 IP 时，仅在已确认本 VM 正在运行的前提下才检测缓存 last_ip
-    if !vm.last_ip.trim().is_empty() && is_tcp_open(&vm.last_ip, vm.rdp_port, 500) {
-        return Some(vm.last_ip.clone());
+    // Tools 暂未返回 IP 时，仅在已确认本 VM 正在运行、端口可达且 ARP/MAC 明确证实归属本机时才接受缓存 last_ip
+    let last_ip = vm.last_ip.trim();
+    if is_usable_guest_ipv4(last_ip) && is_tcp_open(last_ip, vm.rdp_port, 500) {
+        let rows = if vm_macs.is_empty() {
+            Vec::new()
+        } else {
+            read_host_arp_entries()
+        };
+        return verify_quick_fallback_ip_with_arp(&vm_macs, &rows, last_ip);
     }
     None
 }
@@ -2545,5 +2587,57 @@ Interface: 192.168.184.1 --- 0x13
         assert_eq!(opened, vec![r"E:\VM\old.vmx"]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_filter_safe_published_apps_and_quick_arp_fallback() {
+        let make_app = |alias: &str| PublishedApp {
+            alias: alias.into(),
+            name: "N".into(),
+            path: r"C:\a.exe".into(),
+            icon_png_b64: None,
+            pinned: false,
+            last_launched_ts: 0,
+            cmdline: String::new(),
+        };
+        let filtered = filter_safe_published_apps(vec![
+            make_app("VS_Code"),
+            make_app("微信"),
+            make_app("../../../../Users/Public/pwn"),
+            make_app("C:evil"),
+            make_app("App\r\ndrivestoredirect:s:*"),
+        ]);
+        let aliases: Vec<&str> = filtered.iter().map(|a| a.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["VS_Code", "微信"]);
+
+        let vm_macs = vec!["0050563badb5".to_string()];
+        let arp_match = vec![("192.168.1.10".into(), "0050563badb5".into())];
+        let arp_conflict = vec![("192.168.1.10".into(), "aabbccddeeff".into())];
+        let arp_missing: Vec<(String, String)> = Vec::new();
+        let arp_moved = vec![("192.168.1.99".into(), "0050563badb5".into())];
+
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&vm_macs, &arp_match, "192.168.1.10").as_deref(),
+            Some("192.168.1.10")
+        );
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&vm_macs, &arp_conflict, "192.168.1.10"),
+            None,
+            "ARP MAC 冲突时快速路径绝不能连错主机"
+        );
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&vm_macs, &arp_missing, "192.168.1.10"),
+            None,
+            "ARP 缺失无法证实归属时应回退慢速路径"
+        );
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&vm_macs, &arp_moved, "192.168.1.10"),
+            None,
+            "本机 MAC 对应 IP 已变更时不得继续连旧 IP"
+        );
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&[], &arp_missing, "192.168.1.10").as_deref(),
+            Some("192.168.1.10")
+        );
     }
 }

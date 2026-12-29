@@ -210,6 +210,7 @@ fn sanitize_rdp_single_line(raw: &str) -> String {
 pub fn build_rdp_text(ip: &str, vm: &VmRecord, app: &PublishedApp, p: &RdpPreset) -> String {
     let mut out = String::with_capacity(1024);
     write_full_addr_header(&mut out, ip, vm.rdp_port);
+    let safe_alias = sanitize_rdp_single_line(&app.alias);
     let safe_name = sanitize_rdp_single_line(&app.name);
     let safe_user = sanitize_rdp_single_line(&vm.username);
     let safe_cmd = sanitize_rdp_single_line(&app.cmdline);
@@ -220,7 +221,7 @@ pub fn build_rdp_text(ip: &str, vm: &VmRecord, app: &PublishedApp, p: &RdpPreset
          remoteapplicationname:s:{name}\r\n\
          alternate shell:s:rdpinit.exe\r\n\
          disableremoteappcapscheck:i:{caps}\r\n",
-        alias = app.alias,
+        alias = safe_alias,
         name = safe_name,
         caps = bool_i(p.win7_caps_bypass),
     );
@@ -330,11 +331,20 @@ pub(crate) fn is_valid_sha1_hex(hash: &str) -> bool {
     h.len() == SHA1_HEX_LEN && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_sha256_hex(hash: &str) -> bool {
+    let h = hash.trim();
+    h.len() == SHA256_HEX_LEN && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_cert_thumbprint_hex(hash: &str) -> bool {
+    is_valid_sha1_hex(hash) || is_valid_sha256_hex(hash)
+}
+
 fn parse_cert_thumbprints_output(stdout: &str) -> Option<(String, String)> {
     stdout.lines().rev().find_map(|line| {
         let (s256, s1) = line.trim().split_once('|')?;
-        if s256.len() == SHA256_HEX_LEN && s1.len() == SHA1_HEX_LEN {
-            Some((s256.to_string(), s1.to_string()))
+        if is_valid_sha256_hex(s256) && is_valid_sha1_hex(s1) {
+            Some((s256.trim().to_ascii_uppercase(), s1.trim().to_ascii_uppercase()))
         } else {
             None
         }
@@ -345,7 +355,7 @@ fn collect_thumbprints_to_remove(sha256: &str, sha1: &str, ps_output: &str) -> V
     let mut all_remove: Vec<String> = Vec::new();
     for raw in [sha256, sha1] {
         let up = raw.trim().to_ascii_uppercase();
-        if !up.is_empty() && !all_remove.contains(&up) {
+        if is_valid_cert_thumbprint_hex(&up) && !all_remove.contains(&up) {
             all_remove.push(up);
         }
     }
@@ -353,7 +363,7 @@ fn collect_thumbprints_to_remove(sha256: &str, sha1: &str, ps_output: &str) -> V
         if let Some((a, b)) = pair.trim().split_once('|') {
             for part in [a, b] {
                 let up = part.trim().to_ascii_uppercase();
-                if !up.is_empty() && !all_remove.contains(&up) {
+                if is_valid_cert_thumbprint_hex(&up) && !all_remove.contains(&up) {
                     all_remove.push(up);
                 }
             }
@@ -431,14 +441,42 @@ pub fn setup_rdp_auto_signing() -> Result<RdpSignCertInfo, String> {
         r#"$ErrorActionPreference = 'Stop'
 $subject = '{subject}'
 $now = Get-Date
+function Test-VmraSignerCert($c) {{
+    if (-not $c -or $c.Subject -ne $subject -or $c.Issuer -ne $subject) {{ return $false }}
+    if (-not $c.HasPrivateKey -or $c.NotAfter -le $now.AddDays(30)) {{ return $false }}
+    foreach ($ext in $c.Extensions) {{
+        if ($ext.Oid.Value -eq '2.5.29.19') {{
+            $bc = if ($ext -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]) {{
+                $ext
+            }} else {{
+                New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($ext, $ext.Critical)
+            }}
+            if ($bc.CertificateAuthority) {{ return $false }}
+        }}
+    }}
+    $eku = @($c.EnhancedKeyUsageList | ForEach-Object {{ $_.ObjectId }})
+    if ($eku.Count -ne 1 -or $eku[0] -ne '1.3.6.1.5.5.7.3.3') {{ return $false }}
+    try {{
+        $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c)
+        if (-not $rsa -or $rsa.KeySize -lt 2048) {{ return $false }}
+        if ($rsa -is [System.Security.Cryptography.RSACng]) {{
+            if ([int]$rsa.Key.ExportPolicy -ne 0) {{ return $false }}
+        }} elseif ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {{
+            if ($rsa.CspKeyContainerInfo.Exportable) {{ return $false }}
+        }} else {{
+            return $false
+        }}
+    }} catch {{ return $false }}
+    return $true
+}}
 $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My' | Where-Object {{
-    $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt $now.AddDays(30)
+    Test-VmraSignerCert $_
 }} | Sort-Object NotAfter -Descending | Select-Object -First 1
 if (-not $cert) {{
     if (-not (Get-Command New-SelfSignedCertificate -ErrorAction SilentlyContinue)) {{
         throw 'New-SelfSignedCertificate is not available on Windows 7 or stripped PowerShell.'
     }}
-    $cert = New-SelfSignedCertificate -Subject $subject -FriendlyName 'VMware RemoteApp Local Signer' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3') -NotAfter $now.AddYears(10)
+    $cert = New-SelfSignedCertificate -Subject $subject -FriendlyName 'VMware RemoteApp Local Signer' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @('2.5.29.19={{text}}CA=false','2.5.29.37={{text}}1.3.6.1.5.5.7.3.3') -NotAfter $now.AddYears(10)
 }}
 $sha1 = $cert.Thumbprint.ToUpperInvariant()
 $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
@@ -468,10 +506,31 @@ Write-Output ("$sha256|$sha1")
 
     let elev_script = format!(
         r#"$ErrorActionPreference = 'Stop'
+$subject = '{subject}'
 $cerPath = '{cer}'
 $sha256 = '{sha256}'
 $sha1 = '{sha1}'
 $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cerPath)
+$actualSha1 = $certObj.Thumbprint.ToUpperInvariant()
+$sha256Alg = [System.Security.Cryptography.SHA256]::Create()
+$actualSha256 = ([BitConverter]::ToString($sha256Alg.ComputeHash($certObj.RawData))).Replace('-', '').ToUpperInvariant()
+if ($certObj.Subject -ne $subject -or $certObj.Issuer -ne $subject -or $actualSha1 -ne $sha1 -or $actualSha256 -ne $sha256) {{
+    throw 'Refused to install certificate with mismatched subject or thumbprint.'
+}}
+foreach ($ext in $certObj.Extensions) {{
+    if ($ext.Oid.Value -eq '2.5.29.19') {{
+        $bc = if ($ext -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]) {{
+            $ext
+        }} else {{
+            New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($ext, $ext.Critical)
+        }}
+        if ($bc.CertificateAuthority) {{ throw 'Refused to install CA certificate into Root store.' }}
+    }}
+}}
+$eku = @($certObj.EnhancedKeyUsageList | ForEach-Object {{ $_.ObjectId }})
+if ($eku.Count -ne 1 -or $eku[0] -ne '1.3.6.1.5.5.7.3.3') {{
+    throw 'Refused to install certificate without strict Code Signing EKU.'
+}}
 $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
 $store.Open('ReadWrite')
 if (-not ($store.Certificates | Where-Object {{ $_.Thumbprint -eq $sha1 }})) {{ $store.Add($certObj) }}
@@ -493,6 +552,7 @@ foreach ($add in @($sha1, $sha256)) {{
 Set-ItemProperty -Path $rp -Name '{val_name}' -Value ($parts -join ',') -Type String
 [System.IO.File]::WriteAllText('{ok_file}', 'OK', (New-Object System.Text.UTF8Encoding($false)))
 "#,
+        subject = SIGN_CERT_SUBJECT,
         cer = ps_single_quote_escape(&cer_path.to_string_lossy()),
         sha256 = sha256,
         sha1 = sha1,
@@ -524,13 +584,18 @@ pub fn uninstall_rdp_auto_signing(sha256: &str, sha1: &str) -> Result<(), String
     let tmp_dir = std::env::temp_dir();
     let elev_ps = tmp_dir.join(format!("vmra_trust_remove_{}.ps1", stamp));
     let elev_res = tmp_dir.join(format!("vmra_trust_remove_{}.ok", stamp));
-    let s1 = sha1.trim().to_ascii_uppercase();
+    let s1 = if is_valid_sha1_hex(sha1) {
+        sha1.trim().to_ascii_uppercase()
+    } else {
+        String::new()
+    };
 
     let user_clean_script = format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $subject = '{subject}'
+$s1 = '{s1}'
 $found = New-Object System.Collections.ArrayList
-$certs = Get-ChildItem -Path 'Cert:\CurrentUser\My' | Where-Object {{ $_.Subject -eq $subject -or ($_.Thumbprint -eq '{s1}') }}
+$certs = Get-ChildItem -Path 'Cert:\CurrentUser\My' | Where-Object {{ $_.Subject -eq $subject -or ($s1 -and $_.Thumbprint -eq $s1) }}
 foreach ($c in $certs) {{
     $t1 = $c.Thumbprint.ToUpperInvariant()
     $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
@@ -538,7 +603,7 @@ foreach ($c in $certs) {{
     [void]$found.Add("$t256|$t1")
     Remove-Item -LiteralPath $c.PSPath -Force
 }}
-foreach ($rc in (Get-ChildItem -Path 'Cert:\CurrentUser\Root' | Where-Object {{ $_.Subject -eq $subject -or ($_.Thumbprint -eq '{s1}') }})) {{
+foreach ($rc in (Get-ChildItem -Path 'Cert:\CurrentUser\Root' | Where-Object {{ $_.Subject -eq $subject -or ($s1 -and $_.Thumbprint -eq $s1) }})) {{
     Remove-Item -LiteralPath $rc.PSPath -Force
 }}
 Write-Output ($found -join ';')
@@ -697,6 +762,13 @@ pub fn launch_app(
     ip: &str,
     app: &PublishedApp,
 ) -> Result<PathBuf, String> {
+    if !crate::model::is_safe_alias(&app.alias) {
+        return Err(format!(
+            "{}: {}",
+            tr("应用别名含非法字符，已阻止启动", "Blocked launch due to unsafe app alias"),
+            sanitize_rdp_single_line(&app.alias)
+        ));
+    }
     let preset = resolve_preset(store, vm);
     let rdp = build_rdp_text(ip, vm, app, &preset);
     launch_rdp_target(
@@ -1048,13 +1120,26 @@ mod tests {
 
         let s256 = "A".repeat(64);
         let s1 = "B".repeat(40);
+        let s256_other = "c".repeat(64);
+        let s1_other = "d".repeat(40);
         let stdout = format!("noise line\n{}|{}\n", s256, s1);
         assert_eq!(parse_cert_thumbprints_output(&stdout), Some((s256.clone(), s1.clone())));
         assert_eq!(parse_cert_thumbprints_output("bad|output"), None);
+        assert_eq!(
+            parse_cert_thumbprints_output(&format!("{}|{}", "Z".repeat(64), s1)),
+            None,
+            "非十六进制指纹必须被拒绝"
+        );
 
-        let rem = collect_thumbprints_to_remove(&s256, &s1, &format!("{0}|{1};cccc|dddd", s256, s1));
+        let rem = collect_thumbprints_to_remove(
+            &s256,
+            "'; Start-Process calc #",
+            &format!("{0}|{1};{2}|{3};evil'inj|bad", s256, s1, s256_other, s1_other),
+        );
         assert_eq!(rem.len(), 4);
-        assert!(rem.contains(&"CCCC".to_string()));
+        assert!(rem.contains(&s256_other.to_ascii_uppercase()));
+        assert!(rem.contains(&s1_other.to_ascii_uppercase()));
+        assert!(rem.iter().all(|t| is_valid_cert_thumbprint_hex(t)));
         assert!(is_uac_cancelled_message("操作已取消"));
         assert!(is_uac_cancelled_message("The operation was Canceled by the user"));
         assert!(!is_uac_cancelled_message("Access denied"));
@@ -1093,7 +1178,25 @@ mod tests {
             build_elevated_ps1_wrapper(Path::new(r"C:\Users\John Doe\AppData\Local\Temp\test.ps1"));
         assert!(elev_wrap.contains(r#"'-File','"C:\Users\John Doe\AppData\Local\Temp\test.ps1"'"#));
 
-        // .rdp 单行字段清洗（拒绝注入换行）
+        // .rdp 单行字段清洗（拒绝 alias / name 注入换行开启磁盘映射）
         assert_eq!(sanitize_rdp_single_line("App\r\nmalicious:s:1"), "Appmalicious:s:1");
+        let evil_app = PublishedApp {
+            alias: "Evil\r\ndrivestoredirect:s:*".into(),
+            name: "Evil".into(),
+            path: r"C:\evil.exe".into(),
+            icon_png_b64: None,
+            pinned: false,
+            last_launched_ts: 0,
+            cmdline: String::new(),
+        };
+        let rdp_txt = build_rdp_text("10.0.0.8", &vm, &evil_app, &builtin_presets_ref()[0]);
+        assert!(
+            !rdp_txt.lines().any(|l| l.starts_with("drivestoredirect:")),
+            "恶意 alias 中的 CRLF 绝不可注入独立 RDP 配置行"
+        );
+        assert!(
+            launch_app(&AppStore::default(), &vm, "10.0.0.8", &evil_app).is_err(),
+            "launch_app 必须拒绝包含非法字符的 alias"
+        );
     }
 }

@@ -407,26 +407,36 @@ fn ensure_parent_dir(path: &Path) {
     }
 }
 
+fn safe_path_component(raw: &str) -> String {
+    if crate::model::is_safe_alias(raw) {
+        raw.to_string()
+    } else {
+        crate::model::sanitize_alias(raw)
+    }
+}
+
 fn vm_sandbox_path(vm_id: &str) -> PathBuf {
-    root_dir_cached().join("vms").join(vm_id)
+    root_dir_cached()
+        .join("vms")
+        .join(safe_path_component(vm_id))
 }
 
 fn rdp_path_readonly(vm_id: &str, alias: &str) -> PathBuf {
     vm_sandbox_path(vm_id)
         .join("rdp")
-        .join(format!("{}.rdp", alias))
+        .join(format!("{}.rdp", safe_path_component(alias)))
 }
 
 fn ico_path_readonly(vm_id: &str, alias: &str) -> PathBuf {
     vm_sandbox_path(vm_id)
         .join("icons")
-        .join(format!("{}.ico", alias))
+        .join(format!("{}.ico", safe_path_component(alias)))
 }
 
 fn png_path_readonly(vm_id: &str, alias: &str) -> PathBuf {
     vm_sandbox_path(vm_id)
         .join("icons")
-        .join(format!("{}.png", alias))
+        .join(format!("{}.png", safe_path_component(alias)))
 }
 
 fn vm_badge_png_path_readonly(vm_id: &str) -> PathBuf {
@@ -665,6 +675,9 @@ fn write_icon_assets_to_paths(png_dst: &Path, ico_dst: &Path, b64: &Option<Strin
 
 /// 将 Base64 PNG 图标同时落盘为独立 `.png`（UI 加载）与 `.ico`（桌面快捷方式）
 pub fn save_icon_assets(vm_id: &str, alias: &str, b64: &Option<String>) -> Option<PathBuf> {
+    if !crate::model::is_safe_alias(vm_id) || !crate::model::is_safe_alias(alias) {
+        return None;
+    }
     let png_dst = png_path_readonly(vm_id, alias);
     let ico_dst = ico_path_readonly(vm_id, alias);
     write_icon_assets_to_paths(&png_dst, &ico_dst, b64)
@@ -672,6 +685,9 @@ pub fn save_icon_assets(vm_id: &str, alias: &str, b64: &Option<String>) -> Optio
 
 /// 确保快捷方式所需的 `.ico` 存在（优先复用已存 `.ico`，否则从 `.png` 或 Base64 生成）
 pub fn ensure_icon_ico(vm_id: &str, alias: &str, b64: &Option<String>) -> Option<PathBuf> {
+    if !crate::model::is_safe_alias(vm_id) || !crate::model::is_safe_alias(alias) {
+        return None;
+    }
     let ico = ico_path_readonly(vm_id, alias);
     if ico.exists() {
         return Some(ico);
@@ -693,11 +709,17 @@ pub fn ensure_icon_ico(vm_id: &str, alias: &str, b64: &Option<String>) -> Option
 
 /// 读取独立缓存的 `.png` 图标字节（纯读路径，不触发建目录）
 pub fn load_icon_png_bytes(vm_id: &str, alias: &str) -> Option<Vec<u8>> {
+    if !crate::model::is_safe_alias(vm_id) || !crate::model::is_safe_alias(alias) {
+        return None;
+    }
     fs::read(png_path_readonly(vm_id, alias)).ok()
 }
 
 /// 移除单个应用时清理宿主机磁盘缓存（.rdp / .ico / .png，纯删除不触发建目录）
 pub fn cleanup_app_files(vm_id: &str, alias: &str) {
+    if !crate::model::is_safe_alias(vm_id) || !crate::model::is_safe_alias(alias) {
+        return;
+    }
     let _ = fs::remove_file(rdp_path_readonly(vm_id, alias));
     let _ = fs::remove_file(ico_path_readonly(vm_id, alias));
     let _ = fs::remove_file(png_path_readonly(vm_id, alias));
@@ -1177,5 +1199,25 @@ mod tests {
         assert_eq!(meta.version, (1, 0, 4));
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_alias_path_traversal_is_blocked_in_store_helpers() {
+        let vm_id = "vm_safe_1";
+        let sandbox = vm_sandbox_path(vm_id);
+        for bad_alias in [
+            "../../../../Users/Public/pwn",
+            r"..\..\pwn",
+            "C:evil",
+            "C:\\Windows\\evil",
+            "bad\r\nline",
+        ] {
+            assert!(save_icon_assets(vm_id, bad_alias, &Some("AAAA".into())).is_none());
+            assert!(ensure_icon_ico(vm_id, bad_alias, &Some("AAAA".into())).is_none());
+            assert!(load_icon_png_bytes(vm_id, bad_alias).is_none());
+            assert!(png_path_readonly(vm_id, bad_alias).starts_with(&sandbox));
+            assert!(ico_path_readonly(vm_id, bad_alias).starts_with(&sandbox));
+            assert!(rdp_path_readonly(vm_id, bad_alias).starts_with(&sandbox));
+        }
     }
 }
