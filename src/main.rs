@@ -878,16 +878,32 @@ fn main() -> eframe::Result<()> {
     i18n::set_language(i18n::AppLanguage::Auto);
 
     if let Some((vm_id, live_ip)) = parse_delayed_tray_refresh_args() {
-        // 纯后台极轻任务：不建窗口、不初始化 OpenGL、不占单实例锁，建连后 60s 内静默补刷托盘即退出
-        let outcome = store::load_store();
-        if outcome.store.auto_refresh_guest_tray {
-            if let Some(vm) = outcome.store.vms.iter().find(|v| v.id == vm_id) {
-                vmware_bridge::run_delayed_tray_refresh_schedule(
-                    &outcome.store.custom_vmrun_path,
-                    vm,
-                    &live_ip,
-                    || true,
-                );
+        // 纯后台极轻任务：静默免弹窗、不建窗口、不初始化 OpenGL、不占主单实例锁；按 vm_id 去重防并发叠发
+        IS_AUTOSTART_SILENT.store(true, Ordering::Release);
+        let ip_ok = live_ip
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .map(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_link_local())
+            .unwrap_or(false);
+        if ip_ok {
+            let safe_id: String = vm_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(48)
+                .collect();
+            let lock_name = format!(r"Local\VMRA_TrayRefresh_{}", safe_id);
+            if let Some(_vm_guard) = SingleInstanceGuard::try_acquire(&lock_name) {
+                let outcome = store::load_store();
+                if outcome.store.auto_refresh_guest_tray {
+                    if let Some(vm) = outcome.store.vms.iter().find(|v| v.id == vm_id) {
+                        vmware_bridge::run_delayed_tray_refresh_schedule(
+                            &outcome.store.custom_vmrun_path,
+                            vm,
+                            &live_ip,
+                            || true,
+                        );
+                    }
+                }
             }
         }
         return Ok(());

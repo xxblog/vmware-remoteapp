@@ -456,7 +456,7 @@ fn clean_presets_before_save(presets: Vec<RdpPreset>) -> Vec<RdpPreset> {
 fn format_short_fingerprint(sha1: &str) -> String {
     let trimmed = sha1.trim();
     let prefix = tr("证书指纹", "Cert Thumbprint");
-    if trimmed.len() >= 16 {
+    if trimmed.is_ascii() && trimmed.len() >= 16 {
         format!(
             "{} {}…{}",
             prefix,
@@ -859,7 +859,7 @@ fn ui_tray_autostart_card(
                 )
                 .on_hover_text(tr(
                     "RemoteApp 模式下虚拟机不会启动桌面进程，部分常驻托盘的应用首次打开可能不会出现在宿主机右下角；开启后会在建立连接后 60 秒内自动刷新托盘区，断开连接后自动停止。",
-                    "In RemoteApp mode the guest desktop does not start, so some tray apps may not show host tray icons on first launch. When enabled, automatically refreshes the guest tray within 60s after connecting.",
+                    "In RemoteApp mode the guest desktop does not start, so some tray apps may not show host tray icons on first launch. When enabled, automatically refreshes the guest tray within 60s after connecting and stops automatically when disconnected.",
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut sw = auto_refresh_guest_tray;

@@ -1399,7 +1399,44 @@ unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadSt
             state.seen_icon_cache_epoch = cur_icon_epoch;
         }
         sync_tray_icon_appearance(hwnd, state);
-        let active_mstsc = win_api::list_active_mstsc_endpoints();
+        let active_mstsc = if snap.running_vm_count() > 0 {
+            // 轻量只读同步外部桌面快捷方式刚写入的新 last_ip，确保主窗口隐藏在托盘时仍能准确匹配 mstsc
+            let disk_ips = crate::store::read_vm_last_ips_readonly();
+            if !disk_ips.is_empty() {
+                let mut updated = false;
+                if let Ok(mut g) = snapshot_arc.lock() {
+                    let s = Arc::make_mut(&mut *g);
+                    for vm in &mut s.vms {
+                        if vm.state == VmRunState::Running {
+                            if let Some(ip) = disk_ips.get(&vm.vm_id) {
+                                if !ip.is_empty() && vm.last_ip != *ip {
+                                    vm.last_ip = ip.clone();
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+                    if updated {
+                        snap = Arc::clone(&*g);
+                    }
+                }
+            }
+            let targets: std::collections::HashSet<(std::net::Ipv4Addr, u16)> = snap
+                .vms
+                .iter()
+                .filter(|v| v.state == VmRunState::Running)
+                .filter_map(|v| {
+                    v.last_ip
+                        .trim()
+                        .parse::<std::net::Ipv4Addr>()
+                        .ok()
+                        .map(|ip| (ip, v.rdp_port))
+                })
+                .collect();
+            win_api::list_active_mstsc_for_endpoints(&targets)
+        } else {
+            std::collections::HashSet::new()
+        };
         build_tray_menu_spec(
             &snap,
             main_visible,

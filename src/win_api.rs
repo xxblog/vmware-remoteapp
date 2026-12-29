@@ -1873,16 +1873,22 @@ pub fn list_established_ipv4_remotes() -> Option<HashSet<(Ipv4Addr, u16)>> {
     )
 }
 
-/// 查询宿主机当前所有由 `mstsc.exe` 持有且处于 `ESTABLISHED` 状态的 IPv4 远端端点（单次内核 TCP 表快照，< 0.2ms）
-pub fn list_active_mstsc_endpoints() -> HashSet<(Ipv4Addr, u16)> {
+/// 按目标 `(ip, port)` 集合精准查询宿主机上处于 `ESTABLISHED` 状态的 `mstsc.exe` 端点：
+/// 先在内核 TCP 表内存中按目标端点过滤，仅对命中的 0~1 个 PID 调用 `OpenProcess`，避免扫描无关宿主机进程。
+pub fn list_active_mstsc_for_endpoints(
+    targets: &HashSet<(Ipv4Addr, u16)>,
+) -> HashSet<(Ipv4Addr, u16)> {
     const MIB_TCP_STATE_ESTAB: u32 = 5;
+    if targets.is_empty() {
+        return HashSet::new();
+    }
     let Some(rows) = list_ipv4_tcp_connections_with_pid() else {
         return HashSet::new();
     };
     let mut pid_is_mstsc: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut out = HashSet::new();
     for (state, ip, port, pid) in rows {
-        if state != MIB_TCP_STATE_ESTAB || pid == 0 || port == 0 {
+        if state != MIB_TCP_STATE_ESTAB || pid == 0 || port == 0 || !targets.contains(&(ip, port)) {
             continue;
         }
         let is_mstsc = *pid_is_mstsc.entry(pid).or_insert_with(|| {
@@ -1897,15 +1903,34 @@ pub fn list_active_mstsc_endpoints() -> HashSet<(Ipv4Addr, u16)> {
     out
 }
 
-/// 快速检查宿主机上是否存在正在连向指定 `(ip, port)` 的活跃 `mstsc.exe` 远程会话
+/// 快速检查宿主机上是否存在正在连向指定 `(ip, port)` 的活跃 `mstsc.exe` 远程会话（仅核验命中目标端点的 PID）
 pub fn has_active_mstsc_for_endpoint(ip: &str, port: u16) -> bool {
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
     let Ok(target_ip) = ip.trim().parse::<Ipv4Addr>() else {
         return false;
     };
     if port == 0 {
         return false;
     }
-    list_active_mstsc_endpoints().contains(&(target_ip, port))
+    let Some(rows) = list_ipv4_tcp_connections_with_pid() else {
+        return false;
+    };
+    let mut checked_pids = HashSet::new();
+    for (state, rip, rport, pid) in rows {
+        if state != MIB_TCP_STATE_ESTAB || pid == 0 || rip != target_ip || rport != port {
+            continue;
+        }
+        if !checked_pids.insert(pid) {
+            continue;
+        }
+        if process_image_file_name(pid)
+            .map(|n| n.eq_ignore_ascii_case("mstsc.exe"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn process_image_file_name(pid: u32) -> Option<String> {

@@ -921,7 +921,7 @@ where
             })?;
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
         let mut downloaded: u64 = 0;
-        let mut last_report = Instant::now() - Duration::from_secs(1);
+        let mut last_report: Option<Instant> = None;
 
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -963,9 +963,9 @@ where
                     e
                 ));
             }
-            if last_report.elapsed() >= Duration::from_millis(80) {
+            if last_report.map_or(true, |t| t.elapsed() >= Duration::from_millis(80)) {
                 on_progress(downloaded, total);
-                last_report = Instant::now();
+                last_report = Some(Instant::now());
             }
         }
         if let Err(e) = file.flush() {

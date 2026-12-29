@@ -952,6 +952,36 @@ pub fn sync_external_launch_meta(store: &mut AppStore) -> bool {
     merge_external_launch_meta(store, &disk)
 }
 
+/// 极轻只读提取磁盘 `store.json` 中各虚拟机最新 `last_ip`（供托盘右键即时同步外部快捷方式写入的 IP，不走 DPAPI）
+pub fn read_vm_last_ips_readonly() -> std::collections::HashMap<String, String> {
+    #[derive(serde::Deserialize)]
+    struct MinVmIp {
+        id: String,
+        #[serde(default)]
+        last_ip: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct MinStoreIps {
+        #[serde(default)]
+        vms: Vec<MinVmIp>,
+    }
+    let path = root_dir_cached().join("store.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<MinStoreIps>(&raw) else {
+        return std::collections::HashMap::new();
+    };
+    parsed
+        .vms
+        .into_iter()
+        .filter_map(|v| {
+            let ip = v.last_ip.trim().to_string();
+            (!ip.is_empty()).then_some((v.id, ip))
+        })
+        .collect()
+}
+
 pub fn save_store(store: &AppStore) -> Result<(), String> {
     let _proc_lock = win_api::NamedMutexLock::acquire(STORE_IO_MUTEX_NAME, STORE_IO_MUTEX_TIMEOUT_MS);
     save_store_to_path_with_merge(store, &root_dir_cached().join("store.json"), true)

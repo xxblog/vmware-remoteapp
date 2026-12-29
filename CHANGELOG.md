@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.7] - 2026-12-29
+
+### Added
+- Show live remote connection status with one-click Disconnect in the sidebar and system tray submenu when an `mstsc.exe` session is active
+- Add opt-in "Sync Guest Tray Icons" setting (disabled by default) to refresh guest tray icons within 60s after connecting via Task Scheduler `InteractiveToken` and in-memory Win32 P/Invoke
+
+### Changed
+- Unify VM start/resume labels across the sidebar, context menus, tray menu, and logs
+- Scope `mstsc.exe` session checks to managed running VM endpoints instead of inspecting unrelated host processes
+
+### Fixed
+- Fix potential `Instant` subtraction underflow crash on early boot autostart and download progress reporting
+- Fix potential UTF-8 boundary panic when parsing non-ASCII lines in `vmrun list` or `preferences.ini`
+- Harden RDP session disconnect against DHCP IP drift and sync externally updated guest IPs in the tray menu
+
 ## [1.0.6] - 2026-12-29
 
 ### Changed
@@ -76,6 +91,7 @@ All notable changes to this project will be documented in this file.
 - Built-in RDP presets, DPAPI credential storage, and optional `.rdp` self-signing
 - Dark Win32 system tray, Windows startup integration, and English / Simplified Chinese UI
 
+[1.0.7]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.3...v1.0.4

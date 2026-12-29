@@ -1606,11 +1606,9 @@ impl VmPowerAction {
     }
 }
 
-/// 在执行挂起/关机/断电/重启前精准断开宿主机连向该虚拟机 RDP 端点的 `mstsc.exe`：
-/// 优先实时探测当前 Guest IP（防 DHCP 换 IP 后误断另一台虚拟机或断不开自身）；
-/// 若实时查询未就绪再回退缓存 IP，并校验不与其他运行中虚拟机共享同端点防误杀。
-/// 精准断开宿主机连向目标虚拟机的 `mstsc.exe` 远程会话（不挂起、不关机，绝不误伤他机连接）。
-/// 优先命中缓存 `last_ip` 且无同端点并发冲突时直接秒断（0 次 `vmrun` 调用）；未命中时再查实时 IP 兜底。
+/// 精准断开宿主机连向目标虚拟机的 `mstsc.exe` 远程会话（不挂起、不关机，绝不误伤他机连接）：
+/// - 优先快速查询实时 Guest IP（`getGuestIPAddress`，2 秒超时），杜绝 DHCP 漂移误杀他机/他服会话；
+/// - 若实时查询不可用，再校验缓存 `last_ip` 不与其他运行中 VM 冲突，且通过 `.vmx` MAC 与宿主机 ARP 归属核验后才断开。
 pub fn disconnect_vm_rdp_sessions(
     custom_vmrun: &str,
     vmx_path: &str,
@@ -1618,22 +1616,23 @@ pub fn disconnect_vm_rdp_sessions(
     rdp_port: u16,
     peer_running_endpoints: &[(String, u16)],
 ) -> usize {
+    if let Some(live_ip) = query_live_guest_ip_fast(custom_vmrun, vmx_path) {
+        return win_api::disconnect_mstsc_sessions_for_endpoint(&live_ip, rdp_port);
+    }
     let fallback = cached_last_ip.trim();
     let conflicts_with_peer = !fallback.is_empty()
         && peer_running_endpoints
             .iter()
             .any(|(pip, pport)| *pport == rdp_port && pip.trim().eq_ignore_ascii_case(fallback));
-    if !fallback.is_empty()
-        && !conflicts_with_peer
-        && win_api::has_active_mstsc_for_endpoint(fallback, rdp_port)
-    {
-        return win_api::disconnect_mstsc_sessions_for_endpoint(fallback, rdp_port);
-    }
-    if let Some(live_ip) = query_live_guest_ip_fast(custom_vmrun, vmx_path) {
-        return win_api::disconnect_mstsc_sessions_for_endpoint(&live_ip, rdp_port);
-    }
     if fallback.is_empty() || conflicts_with_peer {
         return 0;
+    }
+    let vm_macs = read_vmx_meta(vmx_path).map(|m| m.macs).unwrap_or_default();
+    if !vm_macs.is_empty() {
+        let arp_rows = read_host_arp_entries();
+        if verify_quick_fallback_ip_with_arp(&vm_macs, &arp_rows, fallback).is_none() {
+            return 0;
+        }
     }
     win_api::disconnect_mstsc_sessions_for_endpoint(fallback, rdp_port)
 }
@@ -1680,9 +1679,9 @@ fn build_taskbar_broadcast_ps_script(extra_delays_secs: &[u64]) -> String {
          $cc=[Reflection.CallingConventions]::Standard\n\
          $ca=[Runtime.InteropServices.CallingConvention]::Winapi\n\
          $cs=[Runtime.InteropServices.CharSet]::Unicode\n\
-         $m1=$tb.DefinePInvokeMethod('RegisterWindowMessageW','user32.dll',$ma,$cc,[uint32],@([string]),$ca,$cs)\n\
+         $m1=$tb.DefinePInvokeMethod('RegisterWindowMessageW','user32.dll',$ma,$cc,[uint32],[Type[]]@([string]),$ca,$cs)\n\
          $m1.SetImplementationFlags($m1.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)\n\
-         $m2=$tb.DefinePInvokeMethod('PostMessageW','user32.dll',$ma,$cc,[bool],@([IntPtr],[uint32],[IntPtr],[IntPtr]),$ca,$cs)\n\
+         $m2=$tb.DefinePInvokeMethod('PostMessageW','user32.dll',$ma,$cc,[bool],[Type[]]@([IntPtr],[uint32],[IntPtr],[IntPtr]),$ca,$cs)\n\
          $m2.SetImplementationFlags($m2.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)\n\
          $t=$tb.CreateType()\n\
          $m=$t::RegisterWindowMessageW('TaskbarCreated')\n\
@@ -1714,16 +1713,13 @@ fn build_silent_vbs_launcher() -> String {
 }
 
 /// 生成在非交互 `vmrun runProgramInGuest` 中运行的引导脚本：
-/// - 在纯 RemoteApp (`rdpinit.exe`) 会话里没有 `explorer.exe` / `vmtoolsd -n vmusr`，
-///   `vmrun -interactive` 会直接报 `The specified guest user must be logged in interactively`；
-/// - 改为通过 Windows 原生 `Schedule.Service` COM 创建一次性隐藏任务（`LogonType = 3` / `TASK_LOGON_INTERACTIVE_TOKEN`），
-///   由 Task Scheduler 直接投递到当前用户活跃的 RemoteApp 交互会话中执行无黑框 `wscript.exe`（禁用 WSH 时回退 `powershell.exe`）；
-/// - 交互脚本写入当前用户自己的 `%LOCALAPPDATA%\Temp`（通过 `ProfileList\<SID>` 精准定位，避开 `C:\Windows\Temp` 对未提升交互令牌 `Access Denied` 的权限坑）；
-/// - 触发后立即删除计划任务并清理引导脚本，失败时将精简诊断写入 `guest_err` 供宿主机回传定位。
+/// - 通过 Windows 原生 `Schedule.Service` COM 创建一次性隐藏任务（`LogonType = 3` / `TASK_LOGON_INTERACTIVE_TOKEN`，`Principal.UserId = $sid` 兼容本地/MSA/域账号），
+///   投递到当前用户活跃的 RemoteApp 交互会话中执行无黑框 `wscript.exe`（禁用 WSH 时回退 `powershell.exe`）；
+/// - 交互脚本仅写入当前用户私有 `%LOCALAPPDATA%\Temp`（通过 `ProfileList\<SID>` + 环境变量展开定位，绝不写入共享目录防 TOCTOU）；
+/// - 顺手清理超过 5 分钟前的历史孤儿脚本及未运行的历史 `VMRA_TraySync_*` 任务，触发后立即删除本次计划任务与引导脚本。
 fn build_taskbar_bootstrap_ps_script(
     stamp: &str,
     guest_boot: &str,
-    guest_err: &str,
     broadcast_ps: &str,
     vbs_launcher: &str,
 ) -> String {
@@ -1734,21 +1730,19 @@ fn build_taskbar_bootstrap_ps_script(
     format!(
         "$ErrorActionPreference='Stop'\n\
          $boot='{boot}'\n\
-         $errFile='{err_file}'\n\
          $tn='{tn}'\n\
          $ps=''\n\
          $vbs=''\n\
          $launched=$false\n\
          $folder=$null\n\
-         $diag=New-Object System.Collections.ArrayList\n\
          try {{\n\
          $id=[System.Security.Principal.WindowsIdentity]::GetCurrent()\n\
-         $uid=$id.Name\n\
          $sid=$id.User.Value\n\
          $dir=''\n\
          try {{\n\
          $prof=(Get-ItemProperty -LiteralPath ('HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\'+$sid) -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath\n\
          if($prof){{\n\
+         $prof=[Environment]::ExpandEnvironmentVariables($prof)\n\
          $tdir=Join-Path $prof 'AppData\\Local\\Temp'\n\
          if(-not (Test-Path -LiteralPath $tdir)){{New-Item -ItemType Directory -Path $tdir -Force -ErrorAction SilentlyContinue | Out-Null}}\n\
          if(Test-Path -LiteralPath $tdir){{$dir=$tdir}}\n\
@@ -1761,7 +1755,11 @@ fn build_taskbar_bootstrap_ps_script(
          if(Test-Path -LiteralPath $tdir){{$dir=$tdir}}\n\
          }}\n\
          }}\n\
-         if(-not $dir){{$dir='C:\\Users\\Public'}}\n\
+         if(-not $dir){{exit 1}}\n\
+         try {{\n\
+         $cut=(Get-Date).AddMinutes(-5)\n\
+         Get-ChildItem -LiteralPath $dir -Filter 'vmra_tray_*' -ErrorAction SilentlyContinue | Where-Object {{$_.LastWriteTime -lt $cut}} | Remove-Item -Force -ErrorAction SilentlyContinue\n\
+         }} catch {{}}\n\
          $ps=Join-Path $dir 'vmra_tray_{stamp}.ps1'\n\
          $vbs=Join-Path $dir 'vmra_tray_{stamp}.vbs'\n\
          [System.IO.File]::WriteAllBytes($ps,[System.Convert]::FromBase64String('{ps_b64}'))\n\
@@ -1769,11 +1767,16 @@ fn build_taskbar_bootstrap_ps_script(
          $svc=New-Object -ComObject Schedule.Service\n\
          $svc.Connect()\n\
          $folder=$svc.GetFolder('\\')\n\
+         try {{\n\
+         foreach($ot in $folder.GetTasks(1)){{\n\
+         if($ot.Name -like 'VMRA_TraySync_*' -and $ot.Name -ne $tn -and $ot.State -ne 4){{try{{$folder.DeleteTask($ot.Name,0)}}catch{{}}}}\n\
+         }}\n\
+         }} catch {{}}\n\
          $cands=New-Object System.Collections.ArrayList\n\
          if(Test-Path -LiteralPath 'C:\\Windows\\System32\\wscript.exe'){{\n\
-         [void]$cands.Add(@('wscript','C:\\Windows\\System32\\wscript.exe',('//B //Nologo \"'+$vbs+'\"')))\n\
+         [void]$cands.Add(@('C:\\Windows\\System32\\wscript.exe',('//B //Nologo \"'+$vbs+'\"')))\n\
          }}\n\
-         [void]$cands.Add(@('ps','C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"'+$ps+'\"')))\n\
+         [void]$cands.Add(@('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"'+$ps+'\"')))\n\
          foreach($c in $cands){{\n\
          try {{\n\
          $td=$svc.NewTask(0)\n\
@@ -1783,11 +1786,11 @@ fn build_taskbar_bootstrap_ps_script(
          $td.Settings.DisallowStartIfOnBatteries=$false\n\
          $td.Settings.StopIfGoingOnBatteries=$false\n\
          $td.Settings.ExecutionTimeLimit='PT2M'\n\
-         $td.Principal.UserId=$uid\n\
+         $td.Principal.UserId=$sid\n\
          $td.Principal.LogonType=3\n\
          $act=$td.Actions.Create(0)\n\
-         $act.Path=$c[1]\n\
-         $act.Arguments=$c[2]\n\
+         $act.Path=$c[0]\n\
+         $act.Arguments=$c[1]\n\
          $task=$folder.RegisterTaskDefinition($tn,$td,6,$null,$null,3)\n\
          $null=$task.Run($null)\n\
          $r=267011\n\
@@ -1798,19 +1801,11 @@ fn build_taskbar_bootstrap_ps_script(
          if($r -ne 267011 -and $r -ne 267045){{break}}\n\
          }}\n\
          if($launched){{break}}\n\
-         [void]$diag.Add(($c[0]+('=0x{{0:X8}}' -f [int]$r)))\n\
          if($r -eq -2147023584){{break}}\n\
+         }} catch {{}}\n\
+         }}\n\
+         if(-not $launched){{exit 1}}\n\
          }} catch {{\n\
-         [void]$diag.Add(($c[0]+'_err='+$_.Exception.Message))\n\
-         }}\n\
-         }}\n\
-         if(-not $launched){{\n\
-         $msg='uid='+$uid+'; dir='+$dir+'; '+($diag -join '; ')\n\
-         [System.IO.File]::WriteAllText($errFile,$msg,[System.Text.Encoding]::UTF8)\n\
-         exit 1\n\
-         }}\n\
-         }} catch {{\n\
-         try{{[System.IO.File]::WriteAllText($errFile,('fatal='+$_.Exception.Message),[System.Text.Encoding]::UTF8)}}catch{{}}\n\
          exit 1\n\
          }} finally {{\n\
          if($null -ne $folder){{try{{$folder.DeleteTask($tn,0)}}catch{{}}}}\n\
@@ -1821,7 +1816,6 @@ fn build_taskbar_bootstrap_ps_script(
          }}\n\
          }}\n",
         boot = ps_single_quote_escape(guest_boot),
-        err_file = ps_single_quote_escape(guest_err),
         tn = ps_single_quote_escape(&task_name),
         stamp = ps_single_quote_escape(stamp),
         ps_b64 = ps_b64,
@@ -1831,42 +1825,24 @@ fn build_taskbar_bootstrap_ps_script(
 
 /// 免客户端直通：通过非交互 `vmrun runProgramInGuest` + Windows 原生 `Schedule.Service`
 /// (`TASK_LOGON_INTERACTIVE_TOKEN`) 将静默广播脚本投递到客户机当前用户的 RemoteApp 交互会话，
-/// 广播 `TaskbarCreated` 促使 QQ / 微信等应用重新注册托盘图标并同步至宿主机右下角。
+/// 广播 `TaskbarCreated` 促使驻留托盘的应用重新注册图标并同步至宿主机右下角。
 fn guest_broadcast_taskbar_created(
     custom_vmrun: &str,
     vm: &VmRecord,
     extra_delays_secs: &[u64],
 ) -> Result<(), String> {
     if vm.username.trim().is_empty() || vm.password.is_empty() {
-        return Err(tr(
-            "请先填写虚拟机管理员用户名和密码后再刷新托盘",
-            "Please configure the guest administrator username and password first.",
-        )
-        .into());
+        return Err("missing guest credentials".into());
     }
-    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun).ok_or_else(|| {
-        tr(
-            "未找到 VMware vmrun.exe，请确认本机已安装 VMware Workstation 或 Player",
-            "VMware vmrun.exe not found. Please ensure VMware Workstation or Player is installed.",
-        )
-        .to_string()
-    })?;
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun).ok_or_else(|| "vmrun not found".to_string())?;
 
     let stamp = &uuid::Uuid::new_v4().to_string()[..8];
     let host_boot = std::env::temp_dir().join(format!("vmra_tray_boot_{}.ps1", stamp));
-    let host_err = std::env::temp_dir().join(format!("vmra_tray_err_{}.txt", stamp));
     let guest_boot = format!(r"C:\Windows\Temp\vmra_tray_boot_{}.ps1", stamp);
-    let guest_err = format!(r"C:\Windows\Temp\vmra_tray_err_{}.txt", stamp);
 
     let broadcast_ps = build_taskbar_broadcast_ps_script(extra_delays_secs);
     let vbs_launcher = build_silent_vbs_launcher();
-    let bootstrap_ps = build_taskbar_bootstrap_ps_script(
-        stamp,
-        &guest_boot,
-        &guest_err,
-        &broadcast_ps,
-        &vbs_launcher,
-    );
+    let bootstrap_ps = build_taskbar_bootstrap_ps_script(stamp, &guest_boot, &broadcast_ps, &vbs_launcher);
 
     write_utf8_bom_file(&host_boot, &bootstrap_ps)?;
 
@@ -1881,14 +1857,7 @@ fn guest_broadcast_taskbar_created(
     let _ = fs::remove_file(&host_boot);
     let (ok_copy, out_copy, err_copy) = res_copy?;
     if !ok_copy {
-        return Err(format!(
-            "{}: {}",
-            tr(
-                "无法向虚拟机发送托盘刷新指令",
-                "Failed to send tray refresh script to guest VM",
-            ),
-            format_vmrun_error(&vmrun, &out_copy, &err_copy)
-        ));
+        return Err(format_vmrun_error(&vmrun, &out_copy, &err_copy));
     }
 
     let mut run_boot = vmrun_guest_cmd(&vmrun, drv, vm);
@@ -1909,46 +1878,12 @@ fn guest_broadcast_taskbar_created(
             Ok(r) => r,
             Err(e) => {
                 cleanup_guest_file(&vmrun, drv, vm, &guest_boot);
-                cleanup_guest_file(&vmrun, drv, vm, &guest_err);
                 return Err(e);
             }
         };
     if !ok_run {
         cleanup_guest_file(&vmrun, drv, vm, &guest_boot);
-        // 仅在失败时拉回一行精简诊断信息，成功路径零额外开销
-        let mut guest_diag = String::new();
-        let mut copy_err = vmrun_guest_cmd(&vmrun, drv, vm);
-        copy_err.args([
-            "CopyFileFromGuestToHost",
-            &vm.vmx_path,
-            &guest_err,
-            &host_err.to_string_lossy(),
-        ]);
-        if matches!(
-            run_cmd_with_timeout(&mut copy_err, Duration::from_secs(10)),
-            Ok((true, _, _))
-        ) {
-            if let Ok(raw) = fs::read_to_string(&host_err) {
-                guest_diag = raw.trim_start_matches('\u{feff}').trim().to_string();
-            }
-            let _ = fs::remove_file(&host_err);
-        }
-        cleanup_guest_file(&vmrun, drv, vm, &guest_err);
-
-        let detail = if !guest_diag.is_empty() {
-            guest_diag
-        } else {
-            format_vmrun_error(&vmrun, &out_run, &err_run)
-        };
-        let base = tr(
-            "刷新虚拟机托盘失败（请确认已有活跃远程会话且账号密码与 VMware Tools 正常）",
-            "Failed to refresh guest tray icons (ensure an active remote session exists and VMware Tools / credentials are valid)",
-        );
-        return Err(if detail.trim().is_empty() {
-            base.to_string()
-        } else {
-            format!("{}: {}", base, detail)
-        });
+        return Err(format_vmrun_error(&vmrun, &out_run, &err_run));
     }
     Ok(())
 }
@@ -1977,7 +1912,7 @@ pub fn run_delayed_tray_refresh_schedule<F>(
 ) where
     F: Fn() -> bool,
 {
-    if vm.username.trim().is_empty() || vm.password.is_empty() || live_ip.trim().is_empty() {
+    if vm.username.trim().is_empty() || vm.password.is_empty() || !is_usable_guest_ipv4(live_ip) {
         return;
     }
 
@@ -1997,7 +1932,7 @@ pub fn run_delayed_tray_refresh_schedule<F>(
         thread::sleep((connect_deadline - now).min(Duration::from_millis(400)));
     };
 
-    // 阶段 2：按建连后前密后疏时间点派发单次 vmrun 补刷；任一轮成功或远程连接已断开即立刻退出
+    // 阶段 2：按建连后前密后疏时间点派发单次 vmrun 补刷；任一轮成功、超时或远程已断开即立刻退出
     for &(at_ms, extra_delays) in TRAY_REFRESH_CHECKPOINTS_MS {
         let target = Duration::from_millis(at_ms);
         while connected_at.elapsed() < target {
@@ -2007,11 +1942,10 @@ pub fn run_delayed_tray_refresh_schedule<F>(
             let rem = target.saturating_sub(connected_at.elapsed());
             thread::sleep(rem.min(Duration::from_millis(350)));
         }
-        if !should_continue() {
+        if !should_continue() || connected_at.elapsed() > Duration::from_secs(45) {
             return;
         }
         if !win_api::has_active_mstsc_for_endpoint(live_ip, vm.rdp_port) {
-            // 建连后又断开了：说明用户已关闭远程会话，直接终止不再无效重试
             return;
         }
         if guest_broadcast_taskbar_created(custom_vmrun, vm, extra_delays).is_ok() {
@@ -2038,14 +1972,14 @@ pub fn vm_power_control(
         VmPowerAction::StartHeadless => (
             ["start", vmx_path, "nogui"],
             tr(
-                "已后台无头启动虚拟机，正在等待获取 IP...",
+                "已静默启动虚拟机，正在等待获取 IP...",
                 "Started VM headless, waiting for guest IP...",
             ),
         ),
         VmPowerAction::StartGui => (
             ["start", vmx_path, "gui"],
             tr(
-                "已前台窗口启动虚拟机，正在等待获取 IP...",
+                "已窗口模式启动虚拟机，正在等待获取 IP...",
                 "Started VM in window, waiting for guest IP...",
             ),
         ),
@@ -2246,7 +2180,8 @@ fn parse_vmrun_list_output(stdout: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     for line in stdout.lines().skip(1) {
         let s = line.trim();
-        if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".vmx") {
+        let b = s.as_bytes();
+        if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".vmx") {
             set.insert(normalize_vmx_key(s));
         }
     }
@@ -2512,7 +2447,8 @@ fn parse_preferences_ini_text(text: &str) -> Vec<String> {
         if is_mru || is_opened {
             if let Some((_, v)) = l.split_once('=') {
                 let vmx = decode_vmware_config_value(v.trim().trim_matches('"'));
-                if vmx.len() >= 4 && vmx[vmx.len() - 4..].eq_ignore_ascii_case(".vmx") {
+                let b = vmx.as_bytes();
+                if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".vmx") {
                     out.push(vmx);
                 }
             }
@@ -3163,15 +3099,26 @@ Interface: 192.168.184.1 --- 0x13
         let boot = build_taskbar_bootstrap_ps_script(
             "deadbeef",
             r"C:\Windows\Temp\vmra_tray_boot_deadbeef.ps1",
-            r"C:\Windows\Temp\vmra_tray_err_deadbeef.txt",
             &ps_sched,
             &vbs,
         );
         assert!(boot.contains("ProfileList\\"));
+        assert!(boot.contains("ExpandEnvironmentVariables"));
+        assert!(!boot.contains(r"C:\Users\Public"), "不应回退写入公共可写目录");
         assert!(boot.contains("Schedule.Service"));
+        assert!(boot.contains("$td.Principal.UserId=$sid"));
         assert!(boot.contains("$td.Principal.LogonType=3"));
         assert!(boot.contains("DeleteTask($tn,0)"));
         assert!(boot.contains("FromBase64String('"));
         assert!(boot.contains("VMRA_TraySync_deadbeef"));
+        assert!(ps_once.contains("[Type[]]@([string])"));
+
+        // 中文非 .vmx 行不得因多字节切片边界 panic
+        let parsed_list = parse_vmrun_list_output("Total running VMs: 1\n测试中文提示\nD:\\VMs\\Win11.vmx\n");
+        assert_eq!(parsed_list.len(), 1);
+        let parsed_pref = parse_preferences_ini_text(
+            "pref.openedObj0.file = \"测试\"\npref.mruVM0.filename = \"D:\\VM\\a.vmx\"\n",
+        );
+        assert_eq!(parsed_pref, vec![r"D:\VM\a.vmx"]);
     }
 }

@@ -657,7 +657,7 @@ pub struct VmraCompanionApp {
     vmx_display_name_cache: HashMap<String, Option<String>>,
     last_idle_snapshot_sig: Option<u64>,
     active_rdp_vm_ids: HashSet<String>,
-    last_rdp_poll_instant: Instant,
+    last_rdp_poll_instant: Option<Instant>,
     tray_refresh_gens: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -1004,7 +1004,7 @@ impl VmraCompanionApp {
             vmx_display_name_cache: HashMap::new(),
             last_idle_snapshot_sig: None,
             active_rdp_vm_ids: HashSet::new(),
-            last_rdp_poll_instant: Instant::now() - Duration::from_secs(10),
+            last_rdp_poll_instant: None,
             tray_refresh_gens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tx,
             rx,
@@ -1233,9 +1233,21 @@ impl VmraCompanionApp {
     }
 
     pub fn refresh_active_rdp_states(&mut self) {
-        self.last_rdp_poll_instant = Instant::now();
-        let endpoints = win_api::list_active_mstsc_endpoints();
+        self.last_rdp_poll_instant = Some(Instant::now());
+        let mut targets: HashSet<(std::net::Ipv4Addr, u16)> = HashSet::new();
+        for vm in &self.store.vms {
+            if !self.vm_run_state(vm).is_running() {
+                continue;
+            }
+            if let Ok(ip) = vm.last_ip.trim().parse::<std::net::Ipv4Addr>() {
+                targets.insert((ip, vm.rdp_port));
+            }
+        }
         self.active_rdp_vm_ids.clear();
+        if targets.is_empty() {
+            return;
+        }
+        let endpoints = win_api::list_active_mstsc_for_endpoints(&targets);
         if endpoints.is_empty() {
             return;
         }
@@ -1296,7 +1308,11 @@ impl VmraCompanionApp {
             .store
             .vms
             .iter()
-            .filter(|other| other.id != vm.id && self.vm_run_state(other).is_running())
+            .filter(|other| {
+                other.id != vm.id
+                    && self.vm_run_state(other).is_running()
+                    && !other.last_ip.trim().is_empty()
+            })
             .map(|other| (other.last_ip.clone(), other.rdp_port))
             .collect();
         self.spawn_worker(ctx, move |tx, _| {
@@ -1358,6 +1374,10 @@ impl VmraCompanionApp {
         self.vm_ui.remove(vm_id);
         self.candidates_by_vm.remove(vm_id);
         self.health_by_vm.remove(vm_id);
+        self.active_rdp_vm_ids.remove(vm_id);
+        if let Ok(mut map) = self.tray_refresh_gens.lock() {
+            map.remove(vm_id);
+        }
 
         if let Some((ref sel_vm, _)) = self.global_selected_app {
             if sel_vm == vm_id {
@@ -2104,14 +2124,19 @@ impl VmraCompanionApp {
                         let key = normalize_vmx_key(&vmx_path);
                         let next_st = action.next_run_state();
                         self.state_map.insert(key.clone(), next_st);
-                        if next_st == VmRunState::Running {
-                            if let Some(vm) = self
-                                .store
-                                .vms
-                                .iter()
-                                .find(|v| normalize_vmx_key(&v.vmx_path) == key)
-                            {
-                                self.idle_monitor.snooze_vm(&vm.id, 1);
+                        let matched_vm_id = self
+                            .store
+                            .vms
+                            .iter()
+                            .find(|v| normalize_vmx_key(&v.vmx_path) == key)
+                            .map(|v| v.id.clone());
+                        if let Some(ref vid) = matched_vm_id {
+                            if action.should_disconnect_rdp_first() {
+                                self.bump_tray_refresh_gen(vid);
+                                self.active_rdp_vm_ids.remove(vid);
+                            }
+                            if next_st == VmRunState::Running {
+                                self.idle_monitor.snooze_vm(vid, 1);
                             }
                         }
                         self.tray_dirty = true;
@@ -2245,9 +2270,12 @@ impl VmraCompanionApp {
             self.bump_tray_refresh_gen(&vm.id);
             self.active_rdp_vm_ids.remove(&vm.id);
         }
+        let was_suspended = self.vm_run_state(&vm) == VmRunState::Suspended;
         let desc = match action {
-            VmPowerAction::StartHeadless => tr("后台无头开机", "headless start"),
-            VmPowerAction::StartGui => tr("窗口模式开机", "windowed start"),
+            VmPowerAction::StartHeadless if was_suspended => tr("静默唤醒", "headless resume"),
+            VmPowerAction::StartHeadless => tr("静默开机", "headless start"),
+            VmPowerAction::StartGui if was_suspended => tr("窗口唤醒", "windowed resume"),
+            VmPowerAction::StartGui => tr("窗口开机", "windowed start"),
             VmPowerAction::Suspend => tr("挂起", "suspend"),
             VmPowerAction::ShutdownSoft => tr("安全关机", "graceful shutdown"),
             VmPowerAction::PowerOffHard => tr("强制断电", "force power off"),
@@ -3832,6 +3860,11 @@ impl VmraCompanionApp {
         }
         let focused = hwnd_visible && ctx.input(|i| i.focused);
         if focused {
+            let has_running_vm = self
+                .store
+                .vms
+                .iter()
+                .any(|v| self.vm_run_state(v).is_running());
             if !self.was_focused {
                 if store::sync_external_launch_meta(&mut self.store) {
                     self.tray_dirty = true;
@@ -3840,10 +3873,16 @@ impl VmraCompanionApp {
                 if self.last_scan_instant.elapsed() > Duration::from_secs(15) {
                     self.scan_local_vms(ctx.clone(), true);
                 }
-            } else if self.last_rdp_poll_instant.elapsed() >= Duration::from_secs(2) {
+            } else if has_running_vm
+                && self
+                    .last_rdp_poll_instant
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+            {
                 self.refresh_active_rdp_states();
+            } else if !has_running_vm && !self.active_rdp_vm_ids.is_empty() {
+                self.active_rdp_vm_ids.clear();
             }
-            if self.store.vms.iter().any(|v| self.vm_run_state(v).is_running()) {
+            if has_running_vm {
                 ctx.request_repaint_after(Duration::from_secs(2));
             }
             self.unfocused_since = None;
