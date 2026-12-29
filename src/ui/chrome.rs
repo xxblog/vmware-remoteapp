@@ -1044,19 +1044,39 @@ pub fn ui_edit_vm_badge_modal(app: &mut VmraCompanionApp, ctx: &egui::Context) {
         }
         app.clear_vm_badge_preview_tex();
         if need_async_img_op {
+            // 延后到 WorkerMsg::VmBadgeSaved 回调后再清纹理缓存，避免异步写盘途中读盘闪烁
             app.save_vm_badge_image_async(
                 vm_id.clone(),
                 modal.pending_image_rgba,
                 modal.pending_remove_image,
                 ctx.clone(),
             );
+        } else {
+            app.invalidate_vm_badge_tex(&vm_id);
         }
-        app.invalidate_vm_badge_tex(&vm_id);
         if app.save_store_checked() {
             let log_msg = match (name_changed, badge_changed) {
-                (true, true) => format!("已更新「{}」的名称与自定义图标", norm_name),
-                (true, false) => format!("已将虚拟机「{}」重命名为「{}」", orig_name, norm_name),
-                (false, _) => format!("已更新「{}」的自定义图标", norm_name),
+                (true, true) => {
+                    if i18n::is_en() {
+                        format!("Updated name and badge for '{}'", norm_name)
+                    } else {
+                        format!("已更新「{}」的名称与自定义图标", norm_name)
+                    }
+                }
+                (true, false) => {
+                    if i18n::is_en() {
+                        format!("Renamed VM '{}' to '{}'", orig_name, norm_name)
+                    } else {
+                        format!("已将虚拟机「{}」重命名为「{}」", orig_name, norm_name)
+                    }
+                }
+                (false, _) => {
+                    if i18n::is_en() {
+                        format!("Updated custom badge for '{}'", norm_name)
+                    } else {
+                        format!("已更新「{}」的自定义图标", norm_name)
+                    }
+                }
             };
             app.push_log(LogLevel::Success, log_msg);
         }

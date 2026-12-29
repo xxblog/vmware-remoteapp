@@ -112,14 +112,15 @@ pub fn ui_all_apps_stage(
                 ui.add_space(10.0);
             }
 
-            if handle_launcher_keyboard(
+            let kb = handle_launcher_keyboard(
                 app,
                 ctx,
                 &entries,
                 None,
                 search_events.down_from_search,
                 search_events.enter_from_search,
-            ) {
+            );
+            if matches!(kb, KeyboardOutcome::Launched) {
                 return;
             }
 
@@ -128,7 +129,15 @@ pub fn ui_all_apps_stage(
                 return;
             }
 
-            ui_render_entries(app, ctx, ui, &entries, true, None);
+            ui_render_entries(
+                app,
+                ctx,
+                ui,
+                &entries,
+                true,
+                None,
+                matches!(kb, KeyboardOutcome::SelectionChanged),
+            );
         });
 }
 
@@ -795,14 +804,15 @@ fn ui_single_vm_apps_content(
         ui.add_space(10.0);
     }
 
-    if handle_launcher_keyboard(
+    let kb = handle_launcher_keyboard(
         app,
         ctx,
         &entries,
         Some(vm_ctx.vm_id),
         down_from_search,
         enter_from_search,
-    ) {
+    );
+    if matches!(kb, KeyboardOutcome::Launched) {
         return;
     }
 
@@ -818,7 +828,15 @@ fn ui_single_vm_apps_content(
         return;
     }
 
-    ui_render_entries(app, ctx, ui, &entries, false, Some(vm_ctx.vm_id));
+    ui_render_entries(
+        app,
+        ctx,
+        ui,
+        &entries,
+        false,
+        Some(vm_ctx.vm_id),
+        matches!(kb, KeyboardOutcome::SelectionChanged),
+    );
 }
 
 fn ui_single_vm_batch_bar(
@@ -1191,7 +1209,14 @@ fn draw_launcher_batch_bar(
     act
 }
 
-/// 键盘高效操作流（↑↓ 移动选中，Enter 秒开，Delete 安全删，Ctrl+D 快捷方式，Ctrl+E 编辑）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardOutcome {
+    None,
+    SelectionChanged,
+    Launched,
+}
+
+/// 键盘高效操作流（↑↓ 移动选中并跟随滚动，Enter 秒开，Delete 安全删，Ctrl+D 快捷方式，Ctrl+E 编辑）
 fn handle_launcher_keyboard(
     app: &mut VmraCompanionApp,
     ctx: &egui::Context,
@@ -1199,9 +1224,9 @@ fn handle_launcher_keyboard(
     single_vm_id: Option<&str>,
     down_from_search: bool,
     enter_from_search: bool,
-) -> bool {
+) -> KeyboardOutcome {
     if entries.is_empty() || app.confirm_dialog.is_some() || app.edit_app_modal.is_some() {
-        return false;
+        return KeyboardOutcome::None;
     }
 
     let get_cur_idx = |app: &VmraCompanionApp| -> Option<usize> {
@@ -1235,8 +1260,9 @@ fn handle_launcher_keyboard(
     if down_from_search {
         if let Some(next) = step_selection_index(get_cur_idx(app), entries.len(), true) {
             set_sel(app, entries[next]);
+            return KeyboardOutcome::SelectionChanged;
         }
-        return false;
+        return KeyboardOutcome::None;
     }
 
     if enter_from_search {
@@ -1248,13 +1274,13 @@ fn handle_launcher_keyboard(
             let vm = app.store.vms[target.vm_idx].clone();
             let pa = vm.published_apps[target.app_idx].clone();
             app.launch_app_for_vm(vm, pa, ctx.clone());
-            return true;
+            return KeyboardOutcome::Launched;
         }
-        return false;
+        return KeyboardOutcome::SelectionChanged;
     }
 
     if ctx.wants_keyboard_input() {
-        return false;
+        return KeyboardOutcome::None;
     }
 
     let (up, down, enter, del, ctrl_d, ctrl_e) = ctx.input(|i| {
@@ -1271,8 +1297,9 @@ fn handle_launcher_keyboard(
     if up || down {
         if let Some(next_idx) = step_selection_index(get_cur_idx(app), entries.len(), down) {
             set_sel(app, entries[next_idx]);
+            return KeyboardOutcome::SelectionChanged;
         }
-        return false;
+        return KeyboardOutcome::None;
     }
 
     if let Some(cur_idx) = get_cur_idx(app) {
@@ -1281,7 +1308,7 @@ fn handle_launcher_keyboard(
             let vm = app.store.vms[target.vm_idx].clone();
             let pa = vm.published_apps[target.app_idx].clone();
             app.launch_app_for_vm(vm, pa, ctx.clone());
-            return true;
+            return KeyboardOutcome::Launched;
         } else if ctrl_d && !target.vm_busy {
             let vm = app.store.vms[target.vm_idx].clone();
             let pa = vm.published_apps[target.app_idx].clone();
@@ -1297,7 +1324,7 @@ fn handle_launcher_keyboard(
         handle_launcher_delete_key(app, entries, single_vm_id, get_cur_idx(app));
     }
 
-    false
+    KeyboardOutcome::None
 }
 
 fn handle_launcher_delete_key(
@@ -1346,6 +1373,7 @@ fn ui_render_entries(
     entries: &[LauncherEntryRef],
     show_vm_badge: bool,
     single_vm_id: Option<&str>,
+    scroll_to_selected: bool,
 ) {
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let multi_mode = if let Some(vid) = single_vm_id {
@@ -1374,6 +1402,7 @@ fn ui_render_entries(
         single_vm_id,
         multi_mode,
         pointer_pos,
+        scroll_to_selected,
     };
     let mut action: Option<EntryAction> = None;
 

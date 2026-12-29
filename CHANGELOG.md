@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.6] - 2026-12-29
+
+### Changed
+- Replace per-launch PowerShell shortcut scan with one-time Rust `.lnk` pre-check and move cold-start `vmrun` detection off the UI thread
+- Embed a Per-Monitor V2 DPI manifest, enable Release MSVC `/OPT:ICF=5` + compile-time `log` stripping, and consolidate PNG/ICO resizing (`~2.59 MB`)
+- Upgrade generated self-signed `.rdp` certificates to RSA-3072 (`CA=false`) and test-sign before UAC elevation
+
+### Fixed
+- Harden guest alias validation, `.rdp` CRLF sanitization, certificate uninstall thumbprint validation, and quick-launch ARP/MAC verification
+- Fix `store.json` cross-process write clobbering of external shortcut launch metadata and atomic VM badge saving
+- Fix `tray_menu` Win32 re-entrancy borrow safety, `Enter` submenu expansion, and list/grid keyboard scroll-to-selection
+- Fix CLI wake stage progression, non-English/Traditional Chinese guest Home edition detection (`EditionID`), and silent `.rdp` signing errors
+
 ## [1.0.5] - 2026-12-28
 
 ### Fixed
@@ -63,6 +76,7 @@ All notable changes to this project will be documented in this file.
 - Built-in RDP presets, DPAPI credential storage, and optional `.rdp` self-signing
 - Dark Win32 system tray, Windows startup integration, and English / Simplified Chinese UI
 
+[1.0.6]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/xxblog/vmware-remoteapp/compare/v1.0.2...v1.0.3

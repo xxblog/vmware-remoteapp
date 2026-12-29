@@ -412,16 +412,20 @@ fn sign_rdp_file(rdp_path: &Path, cert_sha1: &str) -> Result<(), String> {
         .creation_flags(win_api::CREATE_NO_WINDOW);
     let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(12))?;
     if !ok {
-        return Err(format!("rdpsign 签名失败: {}", format_cmd_error(&stdout, &stderr)));
+        return Err(format!(
+            "{}: {}",
+            tr("rdpsign 签名失败", "rdpsign signing failed"),
+            format_cmd_error(&stdout, &stderr)
+        ));
     }
     Ok(())
 }
 
 /// 一键初始化本机自签证书并注册系统级发布者信任（消除 RemoteApp 未知发布者安全警告）：
 /// 0. 先前置校验 `rdpsign.exe` 存在，防止家庭版/精简版先弹 UAC 写入孤儿根证书；
-/// 1. 在 `CurrentUser\My` 生成或复用 10 年期、私钥不可导出的专属自签证书；
-/// 2. 请求一次 UAC 管理员授权，将纯公钥安装至 `LocalMachine\Root` 并将 SHA1/SHA256 指纹合并写入 `TrustedCertThumbprints`；
-/// 3. 现场签发一份临时 `.rdp` 验证 `rdpsign.exe` 链路 100% 畅通。
+/// 1. 在 `CurrentUser\My` 生成或复用 10 年期、非 CA、仅代码签名、私钥不可导出的专属自签证书；
+/// 2. 请求 UAC 前先现场试签一份临时 `.rdp` 验证 `rdpsign.exe` 链路畅通，失败则不写入系统根区；
+/// 3. 请求一次 UAC 管理员授权，二次核验证书属性后将纯公钥安装至 `LocalMachine\Root` 并写入 `TrustedCertThumbprints`。
 pub fn setup_rdp_auto_signing() -> Result<RdpSignCertInfo, String> {
     if locate_rdpsign_exe().is_none() {
         return Err(tr(
@@ -499,8 +503,30 @@ Write-Output ("$sha256|$sha1")
 
     let (sha256, sha1) = parse_cert_thumbprints_output(&out_gen).ok_or_else(|| {
         let _ = fs::remove_file(&cer_path);
-        format!("无法解析证书指纹输出: {}", out_gen.trim())
+        format!(
+            "{}: {}",
+            tr("无法解析证书指纹输出", "Failed to parse certificate thumbprint output"),
+            out_gen.trim()
+        )
     })?;
+
+    // 在请求 UAC 写入 LocalMachine\Root 之前，先用当前用户证书试签一份临时 .rdp；
+    // 若 rdpsign.exe 签名失败则直接中止，绝不在系统根存储区遗留孤儿证书！
+    let sample = "full address:s:127.0.0.1\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:||Test\r\n";
+    if let Err(e) = fs::write(&test_rdp, encode_utf16_le_bom(sample)) {
+        let _ = fs::remove_file(&cer_path);
+        return Err(format!(
+            "{}: {}",
+            tr("写入测试 RDP 文件失败", "Failed to write test .rdp file"),
+            e
+        ));
+    }
+    let sign_check = sign_rdp_file(&test_rdp, &sha1);
+    let _ = fs::remove_file(&test_rdp);
+    if let Err(e) = sign_check {
+        let _ = fs::remove_file(&cer_path);
+        return Err(e);
+    }
 
     let _ = update_hkcu_trusted_thumbprints(&[&sha1, &sha256], true);
 
@@ -567,13 +593,6 @@ Set-ItemProperty -Path $rp -Name '{val_name}' -Value ($parts -join ',') -Type St
         let _ = update_hkcu_trusted_thumbprints(&[&sha1, &sha256], false);
         return Err(e);
     }
-
-    let sample = "full address:s:127.0.0.1\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:||Test\r\n";
-    fs::write(&test_rdp, encode_utf16_le_bom(sample))
-        .map_err(|e| format!("写入测试 RDP 文件失败: {}", e))?;
-    let sign_check = sign_rdp_file(&test_rdp, &sha1);
-    let _ = fs::remove_file(&test_rdp);
-    sign_check?;
 
     Ok(RdpSignCertInfo { sha256, sha1 })
 }
@@ -721,6 +740,12 @@ fn run_elevated_ps1(
     Ok(())
 }
 
+/// `.rdp` 启动结果：即使自动签名失败也不阻断拉起 `mstsc.exe`，但透传告警供主界面提示用户重新信任
+#[derive(Debug, Clone)]
+pub struct LaunchRdpOutcome {
+    pub sign_warning: Option<String>,
+}
+
 fn launch_rdp_target(
     store: &AppStore,
     vm: &VmRecord,
@@ -730,14 +755,27 @@ fn launch_rdp_target(
     rdp_text: &str,
     write_err_label: &str,
     spawn_err_label: &str,
-) -> Result<PathBuf, String> {
+) -> Result<LaunchRdpOutcome, String> {
     inject_rdp_credential(ip, vm, preset)?;
     let path = crate::store::rdp_path(&vm.id, alias);
     fs::write(&path, encode_utf16_le_bom(rdp_text))
         .map_err(|e| format!("{}: {}", write_err_label, e))?;
 
+    let mut sign_warning = None;
     if store.rdp_sign_enabled && !store.rdp_sign_sha1.trim().is_empty() {
-        let _ = sign_rdp_file(&path, &store.rdp_sign_sha1);
+        if let Err(e) = sign_rdp_file(&path, &store.rdp_sign_sha1) {
+            sign_warning = Some(if crate::i18n::is_en() {
+                format!(
+                    "Auto-signing .rdp failed ({}). Open Settings → Re-trust Certificate to restore warning-free launches.",
+                    e
+                )
+            } else {
+                format!(
+                    "自动签名 .rdp 失败（{}），本次将显示系统安全提示；请前往「设置 → 重新信任」修复签名证书",
+                    e
+                )
+            });
+        }
     }
 
     let mstsc = system32_tool_path("mstsc.exe");
@@ -752,7 +790,7 @@ fn launch_rdp_target(
             format!("{}: {}", spawn_err_label, e)
         }
     })?;
-    Ok(path)
+    Ok(LaunchRdpOutcome { sign_warning })
 }
 
 /// 生成 UTF-16 LE BOM 的 .rdp（如已开启自动签名则调用 rdpsign 签名）并拉起 mstsc.exe
@@ -761,7 +799,7 @@ pub fn launch_app(
     vm: &VmRecord,
     ip: &str,
     app: &PublishedApp,
-) -> Result<PathBuf, String> {
+) -> Result<LaunchRdpOutcome, String> {
     if !crate::model::is_safe_alias(&app.alias) {
         return Err(format!(
             "{}: {}",
@@ -778,13 +816,17 @@ pub fn launch_app(
         ip,
         &app.alias,
         &rdp,
-        "写入 RDP 文件失败",
-        "拉起 mstsc.exe 失败",
+        tr("写入 RDP 文件失败", "Failed to write .rdp file"),
+        tr("拉起 mstsc.exe 失败", "Failed to launch mstsc.exe"),
     )
 }
 
 /// 一键打开目标虚拟机的完整远程桌面（完整继承当前体验预设，支持自动签名）
-pub fn launch_full_desktop(store: &AppStore, vm: &VmRecord, ip: &str) -> Result<PathBuf, String> {
+pub fn launch_full_desktop(
+    store: &AppStore,
+    vm: &VmRecord,
+    ip: &str,
+) -> Result<LaunchRdpOutcome, String> {
     let preset = resolve_preset(store, vm);
     let rdp = build_full_desktop_rdp_text(ip, vm, &preset);
     launch_rdp_target(
@@ -794,8 +836,8 @@ pub fn launch_full_desktop(store: &AppStore, vm: &VmRecord, ip: &str) -> Result<
         ip,
         "_full_desktop",
         &rdp,
-        "写入桌面 RDP 文件失败",
-        "启动 mstsc.exe 失败",
+        tr("写入桌面 RDP 文件失败", "Failed to write desktop .rdp file"),
+        tr("启动 mstsc.exe 失败", "Failed to start mstsc.exe"),
     )
 }
 
@@ -927,27 +969,87 @@ Write-Output $updated
     )
 }
 
+/// 在二进制 `.lnk` 字节流中检测 ASCII 或 UTF-16LE（完整支持中文等非 ASCII 用户名路径）子串，纯 Rust 零进程预检
+fn bytes_contain_ascii_or_utf16le_ci(haystack: &[u8], needle: &str) -> bool {
+    if haystack.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if needle.is_ascii() {
+        let needle_low: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        if haystack.len() >= needle_low.len()
+            && haystack.windows(needle_low.len()).any(|w| {
+                w.iter()
+                    .zip(needle_low.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            })
+        {
+            return true;
+        }
+    }
+    let fold_u16 = |u: u16| -> u16 {
+        if u <= 0x7F {
+            (u as u8).to_ascii_lowercase() as u16
+        } else {
+            u
+        }
+    };
+    let needle_u16: Vec<u16> = needle.encode_utf16().map(fold_u16).collect();
+    let utf16_bytes_len = needle_u16.len() * 2;
+    haystack.len() >= utf16_bytes_len
+        && haystack.windows(utf16_bytes_len).any(|w| {
+            needle_u16.iter().enumerate().all(|(i, &expected)| {
+                let actual = u16::from_le_bytes([w[i * 2], w[i * 2 + 1]]);
+                fold_u16(actual) == expected
+            })
+        })
+}
+
+/// 纯 Rust 预检桌面是否确实存在指向旧路径的本程序 `.lnk` 快捷方式：
+/// 绝大多数用户无需迁移时 0 进程开销直接返回 false，绝不拉起隐身 PowerShell（同时降低杀软启发式误报）。
+fn desktop_has_candidate_legacy_shortcut(desktop: &Path, stable_exe: &Path) -> bool {
+    let stable_str = stable_exe.to_string_lossy();
+    let Ok(entries) = fs::read_dir(desktop) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().to_ascii_lowercase().ends_with(".lnk") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let is_ours = bytes_contain_ascii_or_utf16le_ci(&bytes, "VMware RemoteApp:")
+            || bytes_contain_ascii_or_utf16le_ci(&bytes, "vmware-remoteapp.exe")
+            || bytes_contain_ascii_or_utf16le_ci(&bytes, "--launch")
+            || bytes_contain_ascii_or_utf16le_ci(&bytes, "--desktop");
+        if !is_ours {
+            continue;
+        }
+        if !bytes_contain_ascii_or_utf16le_ci(&bytes, &stable_str) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 静默将桌面上由本程序早期创建的旧位置 `.lnk` 快捷方式原地迁移指向固定副本 `bin\vmware-remoteapp.exe`
-/// - 仅更新目标路径发生变化的本程序快捷方式，绝不触碰用户其他桌面图标；
-/// - 若桌面无 `.lnk` 或固定副本尚未就绪则零进程开销直接返回 `Ok(0)`。
+/// - 仅在纯 Rust 预检确认存在指向旧路径的本程序快捷方式时才调用 PowerShell 更新，日常 0 进程开销；
+/// - 仅更新目标路径发生变化的本程序快捷方式，绝不触碰用户其他桌面图标。
 pub fn migrate_desktop_shortcuts_to_stable_exe() -> Result<usize, String> {
     let stable_exe = crate::store::stable_launcher_exe_path();
     if !stable_exe.is_file() {
         return Ok(0);
     }
     let desktop = win_api::get_desktop_dir()?;
-    let has_lnk = fs::read_dir(&desktop)
-        .ok()
-        .map(|it| {
-            it.flatten().any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .ends_with(".lnk")
-            })
-        })
-        .unwrap_or(false);
-    if !has_lnk {
+    if !desktop_has_candidate_legacy_shortcut(&desktop, &stable_exe) {
         return Ok(0);
     }
 
@@ -1198,5 +1300,40 @@ mod tests {
             launch_app(&AppStore::default(), &vm, "10.0.0.8", &evil_app).is_err(),
             "launch_app 必须拒绝包含非法字符的 alias"
         );
+
+        // 纯 Rust 桌面旧快捷方式预检：普通用户快捷方式与含中文用户名的已迁移快捷方式均不触发 PowerShell
+        let tmp_desk =
+            std::env::temp_dir().join(format!("vmra_lnk_precheck_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_desk).unwrap();
+        let stable_exe = Path::new(
+            r"C:\Users\张三\AppData\Roaming\VMware-RemoteApp-Studio\bin\vmware-remoteapp.exe",
+        );
+        fs::write(tmp_desk.join("Chrome.lnk"), b"C:\\Program Files\\Chrome\\chrome.exe").unwrap();
+        assert!(!desktop_has_candidate_legacy_shortcut(&tmp_desk, stable_exe));
+
+        let utf16_stable: Vec<u8> = format!(
+            "VMware RemoteApp: --launch vm1 QQ {}",
+            stable_exe.display()
+        )
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+        fs::write(tmp_desk.join("QQ [Win10].lnk"), &utf16_stable).unwrap();
+        assert!(
+            !desktop_has_candidate_legacy_shortcut(&tmp_desk, stable_exe),
+            "含中文用户名的已迁移快捷方式不应误触发 PowerShell"
+        );
+
+        let utf16_legacy: Vec<u8> =
+            "VMware RemoteApp: --launch vm1 WX D:\\Downloads\\vmware-remoteapp.exe"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+        fs::write(tmp_desk.join("WX [Win10].lnk"), &utf16_legacy).unwrap();
+        assert!(
+            desktop_has_candidate_legacy_shortcut(&tmp_desk, stable_exe),
+            "指向旧路径的本程序快捷方式必须触发一次性迁移"
+        );
+        let _ = fs::remove_dir_all(&tmp_desk);
     }
 }

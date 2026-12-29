@@ -24,7 +24,7 @@ Run Windows applications from VMware Workstation / Player VMs as standalone wind
 
 VMware RemoteApp Studio lets you run software installed inside local VMware Windows virtual machines directly on your Windows 10/11 host desktop. Instead of switching into a full VM console window, each published app opens as a native-looking window on your host taskbar with clipboard sharing, HiDPI scaling, and multi-monitor support.
 
-It is distributed as a single portable ~2.7 MB Rust executable and communicates exclusively over VMware's built-in VMware Tools (`vmrun`) channel — nothing is installed inside the guest VM.
+It is distributed as a single portable ~2.6 MB Rust executable and communicates exclusively over VMware's built-in VMware Tools (`vmrun`) channel — nothing is installed inside the guest VM.
 
 > 简体中文用户请阅读 [README_ZH.md](README_ZH.md)（支持 Windows 宿主机 + VMware 虚拟机软件无缝独立窗口、融合模式替代、桌面快捷方式自动后台开机与空闲自动挂起）。
 

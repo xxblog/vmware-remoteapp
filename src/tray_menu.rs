@@ -11,7 +11,9 @@ use crate::win_api::ffi::{
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use eframe::egui::Color32;
-use image::imageops::FilterType;
+use image::imageops::{resize as resize_rgba, FilterType};
+use image::ImageFormat;
+use std::cell::RefCell;
 use std::ffi::{c_void, OsStr};
 use std::ptr;
 use std::sync::{Arc, Once};
@@ -281,11 +283,12 @@ pub(crate) enum TrayMenuIcon {
 
 /// 将本地缓存的应用 PNG 图标解码并缩放至 <=32px 预乘 BGRA，供 GDI `AlphaBlend` 抗锯齿渲染
 pub(crate) fn decode_png_to_tray_icon(png_bytes: &[u8]) -> Option<Arc<TrayIconBitmap>> {
-    let img = image::load_from_memory(png_bytes).ok()?;
-    let rgba = if img.width() > 32 || img.height() > 32 {
-        img.resize_exact(32, 32, FilterType::Lanczos3).to_rgba8()
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
+    let rgba_src = img.to_rgba8();
+    let rgba = if rgba_src.width() > 32 || rgba_src.height() > 32 {
+        resize_rgba(&rgba_src, 32, 32, FilterType::Triangle)
     } else {
-        img.to_rgba8()
+        rgba_src
     };
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
@@ -837,77 +840,109 @@ impl PopupSession {
             || self.sub.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false)
     }
 
-    unsafe fn close_submenu(&mut self) {
-        if let Some(sub) = self.sub.take() {
-            set_window_user_data(sub.hwnd, 0);
-            let _ = DestroyWindow(sub.hwnd);
-        }
+    fn take_submenu_hwnd(&mut self) -> Option<*mut c_void> {
         self.sub_owner_row = None;
+        self.sub.take().map(|s| s.hwnd)
     }
+}
 
-    unsafe fn open_submenu_for_row(&mut self, session_ptr: isize, row_idx: usize) {
-        if self.sub_owner_row == Some(row_idx) && self.sub.is_some() {
-            return;
-        }
-        self.close_submenu();
-        let Some((sub_items, anchor_y_screen, parent_rc)) = self.root.as_ref().and_then(|r| {
-            let entry = r.entries.get(row_idx)?;
-            let FlatEntryKind::SubMenu { items, .. } = &entry.kind else {
-                return None;
+/// 在不持有 `RefCell<PopupSession>` 借用的前提下销毁子菜单窗口，避免 Win32 同步消息重入引发借用冲突/UB
+unsafe fn close_submenu_cell(cell: &RefCell<PopupSession>) {
+    let old_hwnd = match cell.try_borrow_mut() {
+        Ok(mut session) => session.take_submenu_hwnd(),
+        Err(_) => None,
+    };
+    if let Some(hwnd) = old_hwnd {
+        set_window_user_data(hwnd, 0);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// 在释放 `PopupSession` 可变借用后创建并显示子菜单窗口，杜绝 `CreateWindowExW`/`ShowWindow` 同步重入触发 Rust 别名 UB
+unsafe fn open_submenu_for_row_cell(
+    cell: &RefCell<PopupSession>,
+    session_ptr: isize,
+    row_idx: usize,
+) {
+    let already_open = cell
+        .try_borrow()
+        .map(|s| s.sub_owner_row == Some(row_idx) && s.sub.is_some())
+        .unwrap_or(true);
+    if already_open {
+        return;
+    }
+    close_submenu_cell(cell);
+
+    let prepared = match cell.try_borrow() {
+        Ok(session) => {
+            let Some(r) = session.root.as_ref() else {
+                return;
             };
-            let local_rc = r.entry_client_rect(row_idx)?;
+            let Some(FlatEntryKind::SubMenu { items, .. }) =
+                r.entries.get(row_idx).map(|e| &e.kind)
+            else {
+                return;
+            };
+            let Some(local_rc) = r.entry_client_rect(row_idx) else {
+                return;
+            };
             let mut wr = RectW::default();
             let _ = GetWindowRect(r.hwnd, &mut wr);
-            Some((items.clone(), wr.top + local_rc.top, wr))
-        }) else {
-            return;
-        };
-
-        let Some(mut sub_state) = build_popup_panel(
-            &self.theme,
-            self.root.as_ref().unwrap().hwnd,
-            &sub_items,
-            self.work_area.height(),
-        ) else {
-            return;
-        };
-        let gap = self.theme.px(2.0);
-        let pos = compute_submenu_pos(
-            parent_rc,
-            anchor_y_screen - self.theme.px(PAD_Y_LOGICAL),
-            sub_state.width,
-            sub_state.height,
-            self.work_area,
-            gap,
-        );
-        let h_inst = GetModuleHandleW(ptr::null());
-        let cls_w = win_api::to_wide_null(OsStr::new(POPUP_CLASS_NAME));
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            cls_w.as_ptr(),
-            ptr::null(),
-            WS_POPUP,
-            pos.x,
-            pos.y,
-            sub_state.width,
-            sub_state.height,
-            self.root.as_ref().unwrap().hwnd,
-            ptr::null_mut(),
-            h_inst,
-            ptr::null_mut(),
-        );
-        if hwnd.is_null() {
-            return;
+            let anchor_y_screen = wr.top + local_rc.top;
+            let Some(sub_state) =
+                build_popup_panel(&session.theme, r.hwnd, items, session.work_area.height())
+            else {
+                return;
+            };
+            let gap = session.theme.px(2.0);
+            let pos = compute_submenu_pos(
+                wr,
+                anchor_y_screen - session.theme.px(PAD_Y_LOGICAL),
+                sub_state.width,
+                sub_state.height,
+                session.work_area,
+                gap,
+            );
+            Some((r.hwnd, pos, sub_state))
         }
-        sub_state.rounded_corners = apply_dwm_popup_frame(hwnd);
-        sub_state.hwnd = hwnd;
-        // 先 ShowWindow（此时 user_data 尚为 0，所有同步窗口消息直接走 DefWindowProcW 绝不重入构造第二份 &mut PopupSession）
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        set_window_user_data(hwnd, session_ptr);
-        self.sub = Some(sub_state);
-        self.sub_owner_row = Some(row_idx);
-        let _ = InvalidateRect(hwnd, ptr::null(), 0);
+        Err(_) => return,
+    };
+    let Some((root_hwnd, pos, mut sub_state)) = prepared else {
+        return;
+    };
+
+    let h_inst = GetModuleHandleW(ptr::null());
+    let cls_w = win_api::to_wide_null(OsStr::new(POPUP_CLASS_NAME));
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        cls_w.as_ptr(),
+        ptr::null(),
+        WS_POPUP,
+        pos.x,
+        pos.y,
+        sub_state.width,
+        sub_state.height,
+        root_hwnd,
+        ptr::null_mut(),
+        h_inst,
+        ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        return;
     }
+    sub_state.rounded_corners = apply_dwm_popup_frame(hwnd);
+    sub_state.hwnd = hwnd;
+    // 先 ShowWindow（此时 user_data 尚为 0，且当前无任何 PopupSession 活跃借用）
+    let _ = ShowWindow(hwnd, SW_SHOWNA);
+    if let Ok(mut session) = cell.try_borrow_mut() {
+        session.sub = Some(sub_state);
+        session.sub_owner_row = Some(row_idx);
+    } else {
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
+    set_window_user_data(hwnd, session_ptr);
+    let _ = InvalidateRect(hwnd, ptr::null(), 0);
 }
 
 /// 为弹出窗口启用 Win11 原生柔和圆角并关闭系统粗描边，统一改由自绘 1px 极细暗色边区分背景
@@ -1676,90 +1711,122 @@ unsafe extern "system" fn popup_wnd_proc(
     if ptr_val == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let session = &mut *(ptr_val as *mut PopupSession);
+    let cell = &*(ptr_val as *const RefCell<PopupSession>);
 
     match msg {
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => {
             // 点击或悬停子菜单时不抢占父菜单焦点，防止触发误关
-            if session.sub.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) {
+            if cell
+                .try_borrow()
+                .map(|s| s.sub.as_ref().map(|sub| sub.hwnd == hwnd).unwrap_or(false))
+                .unwrap_or(false)
+            {
                 return MA_NOACTIVATE;
             }
         }
         WM_PAINT => {
-            let is_sub = session.sub.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false);
-            if is_sub {
-                if let Some(ref panel) = session.sub {
-                    paint_popup_panel(hwnd, &session.theme, panel, None);
+            if let Ok(session) = cell.try_borrow() {
+                let is_sub = session.sub.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false);
+                if is_sub {
+                    if let Some(ref panel) = session.sub {
+                        paint_popup_panel(hwnd, &session.theme, panel, None);
+                    }
+                } else if let Some(ref panel) = session.root {
+                    paint_popup_panel(hwnd, &session.theme, panel, session.sub_owner_row);
                 }
-            } else if let Some(ref panel) = session.root {
-                paint_popup_panel(hwnd, &session.theme, panel, session.sub_owner_row);
             }
             return 0;
         }
         WM_MOUSEMOVE => {
             let x = (lparam as u32 & 0xFFFF) as i16 as i32;
             let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+            let mut need_track_mouse = false;
+            let mut need_repaint_self = false;
             let mut open_sub_row: Option<usize> = None;
             let mut should_close_sub = false;
-            if let Some((panel, is_sub)) = session.panel_for_hwnd_mut(hwnd) {
-                if !panel.tracking_mouse {
-                    let mut tme = TrackMouseEventW {
-                        cb_size: std::mem::size_of::<TrackMouseEventW>() as u32,
-                        dw_flags: TME_LEAVE,
-                        hwnd_track: hwnd,
-                        dw_hover_time: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                    panel.tracking_mouse = true;
-                }
-                let hit = panel.hit_test(x, y);
-                if panel.hovered_idx != hit {
-                    panel.hovered_idx = hit;
-                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
-                }
-                if !is_sub {
-                    match hit.and_then(|idx| panel.entries.get(idx).map(|e| (idx, &e.kind))) {
-                        Some((idx, FlatEntryKind::SubMenu { .. })) => open_sub_row = Some(idx),
-                        Some(_) => should_close_sub = true,
-                        None => {}
+            let mut root_hwnd_to_repaint: Option<*mut c_void> = None;
+            if let Ok(mut session) = cell.try_borrow_mut() {
+                if let Some((panel, is_sub)) = session.panel_for_hwnd_mut(hwnd) {
+                    if !panel.tracking_mouse {
+                        panel.tracking_mouse = true;
+                        need_track_mouse = true;
+                    }
+                    let hit = panel.hit_test(x, y);
+                    if panel.hovered_idx != hit {
+                        panel.hovered_idx = hit;
+                        need_repaint_self = true;
+                    }
+                    if !is_sub {
+                        match hit.and_then(|idx| panel.entries.get(idx).map(|e| (idx, &e.kind))) {
+                            Some((idx, FlatEntryKind::SubMenu { .. })) => open_sub_row = Some(idx),
+                            Some(_) => should_close_sub = true,
+                            None => {}
+                        }
                     }
                 }
+                if should_close_sub && session.sub.is_none() {
+                    should_close_sub = false;
+                }
+                if open_sub_row.is_some() || should_close_sub {
+                    root_hwnd_to_repaint = session.root.as_ref().map(|r| r.hwnd);
+                }
+            }
+            if need_track_mouse {
+                let mut tme = TrackMouseEventW {
+                    cb_size: std::mem::size_of::<TrackMouseEventW>() as u32,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if need_repaint_self {
+                let _ = InvalidateRect(hwnd, ptr::null(), 0);
             }
             if let Some(row_idx) = open_sub_row {
-                session.open_submenu_for_row(ptr_val, row_idx);
-                if let Some(ref r) = session.root {
-                    let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+                open_submenu_for_row_cell(cell, ptr_val, row_idx);
+                if let Some(r_hwnd) = root_hwnd_to_repaint {
+                    let _ = InvalidateRect(r_hwnd, ptr::null(), 0);
                 }
-            } else if should_close_sub && session.sub.is_some() {
-                session.close_submenu();
-                if let Some(ref r) = session.root {
-                    let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+            } else if should_close_sub {
+                close_submenu_cell(cell);
+                if let Some(r_hwnd) = root_hwnd_to_repaint {
+                    let _ = InvalidateRect(r_hwnd, ptr::null(), 0);
                 }
             }
             return 0;
         }
         WM_MOUSELEAVE => {
-            if let Some((panel, _)) = session.panel_for_hwnd_mut(hwnd) {
-                panel.tracking_mouse = false;
-                if panel.hovered_idx.is_some() {
-                    panel.hovered_idx = None;
-                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
+            let mut need_repaint = false;
+            if let Ok(mut session) = cell.try_borrow_mut() {
+                if let Some((panel, _)) = session.panel_for_hwnd_mut(hwnd) {
+                    panel.tracking_mouse = false;
+                    if panel.hovered_idx.is_some() {
+                        panel.hovered_idx = None;
+                        need_repaint = true;
+                    }
                 }
+            }
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, ptr::null(), 0);
             }
             return 0;
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let x = (lparam as u32 & 0xFFFF) as i16 as i32;
             let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
-            if let Some((panel, _)) = session.panel_for_hwnd_mut(hwnd) {
-                if let Some(idx) = panel.hit_test(x, y) {
-                    if let Some(FlatEntryKind::Action { id, enabled: true, .. }) =
-                        panel.entries.get(idx).map(|e| &e.kind)
-                    {
-                        session.chosen_id = *id;
-                        session.running = false;
+            if let Ok(mut session) = cell.try_borrow_mut() {
+                let picked = session.panel_for_hwnd_mut(hwnd).and_then(|(panel, _)| {
+                    let idx = panel.hit_test(x, y)?;
+                    match panel.entries.get(idx).map(|e| &e.kind) {
+                        Some(FlatEntryKind::Action { id, enabled: true, .. }) => Some(*id),
+                        _ => None,
                     }
+                });
+                if let Some(id) = picked {
+                    session.chosen_id = id;
+                    session.running = false;
                 }
             }
             return 0;
@@ -1767,80 +1834,112 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) == WA_INACTIVE {
                 let other = lparam as *mut c_void;
-                if !session.is_own_window(other) {
-                    session.running = false;
+                if let Ok(mut session) = cell.try_borrow_mut() {
+                    if !session.is_own_window(other) {
+                        session.running = false;
+                    }
                 }
             }
             return 0;
         }
         WM_CANCELMODE => {
-            session.running = false;
+            if let Ok(mut session) = cell.try_borrow_mut() {
+                session.running = false;
+            }
             return 0;
         }
         WM_KEYDOWN => {
-            match wparam {
-                VK_ESCAPE => {
-                    if session.sub.is_some() {
-                        session.close_submenu();
-                        if let Some(ref r) = session.root {
-                            let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+            enum KeyAction {
+                None,
+                CloseSub(Option<*mut c_void>),
+                OpenSub(usize, Option<*mut c_void>),
+                Repaint(*mut c_void),
+            }
+            let mut act = KeyAction::None;
+            if let Ok(mut session) = cell.try_borrow_mut() {
+                match wparam {
+                    VK_ESCAPE => {
+                        if session.sub.is_some() {
+                            act = KeyAction::CloseSub(session.root.as_ref().map(|r| r.hwnd));
+                        } else {
+                            session.running = false;
                         }
-                    } else {
-                        session.running = false;
                     }
-                }
-                VK_UP | VK_DOWN => {
-                    let delta = if wparam == VK_UP { -1 } else { 1 };
-                    if let Some(ref mut s) = session.sub {
-                        s.move_selection(delta);
-                        let _ = InvalidateRect(s.hwnd, ptr::null(), 0);
-                    } else if let Some(ref mut r) = session.root {
-                        r.move_selection(delta);
-                        let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+                    VK_UP | VK_DOWN => {
+                        let delta = if wparam == VK_UP { -1 } else { 1 };
+                        if let Some(ref mut s) = session.sub {
+                            s.move_selection(delta);
+                            act = KeyAction::Repaint(s.hwnd);
+                        } else if let Some(ref mut r) = session.root {
+                            r.move_selection(delta);
+                            act = KeyAction::Repaint(r.hwnd);
+                        }
                     }
-                }
-                VK_RIGHT => {
-                    if session.sub.is_none() {
-                        if let Some(idx) = session.root.as_ref().and_then(|r| r.hovered_idx) {
-                            session.open_submenu_for_row(ptr_val, idx);
-                            if let Some(ref mut s) = session.sub {
-                                s.move_selection(1);
-                                let _ = InvalidateRect(s.hwnd, ptr::null(), 0);
+                    VK_RIGHT => {
+                        if session.sub.is_none() {
+                            if let Some(idx) = session.root.as_ref().and_then(|r| r.hovered_idx) {
+                                act = KeyAction::OpenSub(idx, session.root.as_ref().map(|r| r.hwnd));
                             }
-                            if let Some(ref r) = session.root {
-                                let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+                        }
+                    }
+                    VK_LEFT => {
+                        if session.sub.is_some() {
+                            act = KeyAction::CloseSub(session.root.as_ref().map(|r| r.hwnd));
+                        }
+                    }
+                    VK_RETURN => {
+                        if let Some(ref s) = session.sub {
+                            let picked = s.hovered_idx.and_then(|i| match s.entries.get(i).map(|e| &e.kind) {
+                                Some(FlatEntryKind::Action { id, enabled: true, .. }) => Some(*id),
+                                _ => None,
+                            });
+                            if let Some(id) = picked {
+                                session.chosen_id = id;
+                                session.running = false;
+                            }
+                        } else if let Some(ref r) = session.root {
+                            if let Some(i) = r.hovered_idx {
+                                match r.entries.get(i).map(|e| &e.kind) {
+                                    Some(FlatEntryKind::Action { id, enabled: true, .. }) => {
+                                        session.chosen_id = *id;
+                                        session.running = false;
+                                    }
+                                    Some(FlatEntryKind::SubMenu { .. }) => {
+                                        act = KeyAction::OpenSub(i, Some(r.hwnd));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                VK_LEFT => {
-                    if session.sub.is_some() {
-                        session.close_submenu();
-                        if let Some(ref r) = session.root {
-                            let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
-                        }
+            }
+            match act {
+                KeyAction::None => {}
+                KeyAction::Repaint(target) => {
+                    let _ = InvalidateRect(target, ptr::null(), 0);
+                }
+                KeyAction::CloseSub(root_hwnd) => {
+                    close_submenu_cell(cell);
+                    if let Some(r_hwnd) = root_hwnd {
+                        let _ = InvalidateRect(r_hwnd, ptr::null(), 0);
                     }
                 }
-                VK_RETURN => {
-                    let picked = if let Some(ref s) = session.sub {
-                        s.hovered_idx.and_then(|i| match s.entries.get(i).map(|e| &e.kind) {
-                            Some(FlatEntryKind::Action { id, enabled: true, .. }) => Some(*id),
-                            _ => None,
-                        })
-                    } else if let Some(ref r) = session.root {
-                        r.hovered_idx.and_then(|i| match r.entries.get(i).map(|e| &e.kind) {
-                            Some(FlatEntryKind::Action { id, enabled: true, .. }) => Some(*id),
-                            _ => None,
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(id) = picked {
-                        session.chosen_id = id;
-                        session.running = false;
+                KeyAction::OpenSub(idx, root_hwnd) => {
+                    open_submenu_for_row_cell(cell, ptr_val, idx);
+                    let sub_hwnd = cell.try_borrow_mut().ok().and_then(|mut s| {
+                        let sub = s.sub.as_mut()?;
+                        sub.move_selection(1);
+                        Some(sub.hwnd)
+                    });
+                    if let Some(sh) = sub_hwnd {
+                        let _ = InvalidateRect(sh, ptr::null(), 0);
+                    }
+                    if let Some(r_hwnd) = root_hwnd {
+                        let _ = InvalidateRect(r_hwnd, ptr::null(), 0);
                     }
                 }
-                _ => {}
             }
             return 0;
         }
@@ -1926,7 +2025,7 @@ pub(crate) unsafe fn show_dark_popup_menu(
     root_state.rounded_corners = apply_dwm_popup_frame(root_hwnd);
     root_state.hwnd = root_hwnd;
 
-    let mut session = Box::new(PopupSession {
+    let session_cell = Box::new(RefCell::new(PopupSession {
         theme,
         work_area,
         root: Some(root_state),
@@ -1934,8 +2033,8 @@ pub(crate) unsafe fn show_dark_popup_menu(
         sub_owner_row: None,
         chosen_id: 0,
         running: true,
-    });
-    let session_ptr = (&mut *session as *mut PopupSession) as isize;
+    }));
+    let session_ptr = (&*session_cell as *const RefCell<PopupSession>) as isize;
     set_window_user_data(root_hwnd, session_ptr);
 
     win_api::set_foreground_window_raw(root_hwnd);
@@ -1943,7 +2042,7 @@ pub(crate) unsafe fn show_dark_popup_menu(
     win_api::set_foreground_window_raw(root_hwnd);
 
     let mut msg: MsgW = std::mem::zeroed();
-    while session.running {
+    while session_cell.borrow().running {
         let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
         if ret <= 0 {
             if ret == 0 {
@@ -1958,7 +2057,7 @@ pub(crate) unsafe fn show_dark_popup_menu(
                 WM_TRAY_SHUTDOWN | WM_TRAY_FORCE_EXIT | WM_DESTROY
             )
         {
-            session.running = false;
+            session_cell.borrow_mut().running = false;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             break;
@@ -1968,28 +2067,36 @@ pub(crate) unsafe fn show_dark_popup_menu(
             let wheel_delta = ((msg.wparam >> 16) & 0xFFFF) as i16 as i32;
             let mut cur = PointW::default();
             let _ = GetCursorPos(&mut cur);
-            let row_h = session.theme.px(ITEM_LOGICAL_H);
-            let mut handled = false;
-            if let Some(ref mut s) = session.sub {
-                let mut wr = RectW::default();
-                let _ = GetWindowRect(s.hwnd, &mut wr);
-                if wr.contains(cur.x, cur.y) {
-                    if s.scroll_at(cur.x - wr.left, cur.y - wr.top, wheel_delta, row_h) {
-                        let _ = InvalidateRect(s.hwnd, ptr::null(), 0);
-                    }
-                    handled = true;
-                }
-            }
-            if !handled {
-                if let Some(ref mut r) = session.root {
+            let repaint_hwnd = {
+                let mut session = session_cell.borrow_mut();
+                let row_h = session.theme.px(ITEM_LOGICAL_H);
+                let mut target: Option<*mut c_void> = None;
+                let mut handled = false;
+                if let Some(ref mut s) = session.sub {
                     let mut wr = RectW::default();
-                    let _ = GetWindowRect(r.hwnd, &mut wr);
+                    let _ = GetWindowRect(s.hwnd, &mut wr);
                     if wr.contains(cur.x, cur.y) {
-                        if r.scroll_at(cur.x - wr.left, cur.y - wr.top, wheel_delta, row_h) {
-                            let _ = InvalidateRect(r.hwnd, ptr::null(), 0);
+                        if s.scroll_at(cur.x - wr.left, cur.y - wr.top, wheel_delta, row_h) {
+                            target = Some(s.hwnd);
+                        }
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    if let Some(ref mut r) = session.root {
+                        let mut wr = RectW::default();
+                        let _ = GetWindowRect(r.hwnd, &mut wr);
+                        if wr.contains(cur.x, cur.y)
+                            && r.scroll_at(cur.x - wr.left, cur.y - wr.top, wheel_delta, row_h)
+                        {
+                            target = Some(r.hwnd);
                         }
                     }
                 }
+                target
+            };
+            if let Some(th) = repaint_hwnd {
+                let _ = InvalidateRect(th, ptr::null(), 0);
             }
             continue;
         }
@@ -1997,12 +2104,14 @@ pub(crate) unsafe fn show_dark_popup_menu(
         DispatchMessageW(&msg);
     }
 
-    session.close_submenu();
-    if let Some(root) = session.root.take() {
-        set_window_user_data(root.hwnd, 0);
-        let _ = DestroyWindow(root.hwnd);
+    close_submenu_cell(&session_cell);
+    let root_to_destroy = session_cell.borrow_mut().root.take().map(|r| r.hwnd);
+    if let Some(r_hwnd) = root_to_destroy {
+        set_window_user_data(r_hwnd, 0);
+        let _ = DestroyWindow(r_hwnd);
     }
-    session.chosen_id
+    let chosen = session_cell.borrow().chosen_id;
+    chosen
 }
 
 #[cfg(test)]

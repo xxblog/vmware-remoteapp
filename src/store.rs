@@ -486,14 +486,26 @@ fn dpapi_cache_remove(vm_id: &str) {
     }
 }
 
+fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w <= max_dim && h <= max_dim {
+        return (w.max(1), h.max(1));
+    }
+    let scale = (max_dim as f64 / w as f64).min(max_dim as f64 / h as f64);
+    (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    )
+}
+
 /// 将任意图像编码为标准单帧 32-bit BGRA DIB Windows `.ico`（零额外 image/ico 特性依赖，兼容 Win7~Win11）
 fn encode_image_to_ico_bytes(img: &image::DynamicImage) -> Vec<u8> {
-    let resized;
-    let rgba = if img.width() > MAX_ICO_DIM || img.height() > MAX_ICO_DIM {
-        resized = img.resize(MAX_ICO_DIM, MAX_ICO_DIM, image::imageops::FilterType::Triangle);
-        resized.to_rgba8()
+    let rgba_src = img.to_rgba8();
+    let (w0, h0) = rgba_src.dimensions();
+    let rgba = if w0 > MAX_ICO_DIM || h0 > MAX_ICO_DIM {
+        let (nw, nh) = fit_dimensions(w0, h0, MAX_ICO_DIM);
+        image::imageops::resize(&rgba_src, nw, nh, image::imageops::FilterType::Triangle)
     } else {
-        img.to_rgba8()
+        rgba_src
     };
     let (w, h) = (rgba.width().max(1), rgba.height().max(1));
     encode_rgba_to_single_ico(w, h, rgba.as_raw())
@@ -568,24 +580,33 @@ fn crop_and_resize_square_rgba(
     img: &image::DynamicImage,
     target_size: u32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h) = (img.width(), img.height());
+    let rgba_src = img.to_rgba8();
+    let (w, h) = rgba_src.dimensions();
     if w == 0 || h == 0 {
-        return Err("图片尺寸无效".into());
+        return Err(tr("图片尺寸无效", "Invalid image dimensions").into());
     }
     let side = w.min(h);
-    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let resized = cropped.resize_exact(
-        target_size,
-        target_size,
-        image::imageops::FilterType::Triangle,
-    );
-    let rgba = resized.to_rgba8();
+    let cropped =
+        image::imageops::crop_imm(&rgba_src, (w - side) / 2, (h - side) / 2, side, side).to_image();
+    let rgba = if side == target_size {
+        cropped
+    } else {
+        image::imageops::resize(
+            &cropped,
+            target_size,
+            target_size,
+            image::imageops::FilterType::Triangle,
+        )
+    };
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 /// 将任意常见图片（PNG 原生零进程解码，JPG/BMP/ICO/GIF/TIFF 等自动借用系统 GDI+ 转换）居中裁剪为 96×96 RGBA 字节
 pub fn decode_image_file_to_square_rgba(src: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let img = if let Ok(native) = image::open(src) {
+    let img = if let Some(native) = fs::read(src)
+        .ok()
+        .and_then(|b| image::load_from_memory_with_format(&b, ImageFormat::Png).ok())
+    {
         native
     } else {
         // 回退用 Windows 内置 System.Drawing 转换 JPG / BMP / ICO / GIF / TIFF 为内存 PNG（带超时保护）
@@ -644,14 +665,42 @@ pub fn decode_image_file_to_square_rgba(src: &Path) -> Result<(u32, u32, Vec<u8>
     crop_and_resize_square_rgba(&img, BADGE_ICON_SIZE)
 }
 
-/// 将 96×96 RGBA 图像零拷贝借用保存为虚拟机自定义图标 PNG
+/// 将 96×96 RGBA 图像零拷贝借用并原子落盘为虚拟机自定义图标 PNG（避免并发读盘读到半截损坏文件）
 pub fn save_vm_badge_rgba(vm_id: &str, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    let buf: image::ImageBuffer<image::Rgba<u8>, &[u8]> = image::ImageBuffer::from_raw(w, h, rgba)
-        .ok_or_else(|| "图标像素数据长度无效".to_string())?;
+    use image::ImageEncoder;
+    let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || rgba.len() != expected_len {
+        return Err(tr("图标像素数据长度无效", "Invalid icon pixel buffer length").to_string());
+    }
     let dst = vm_badge_png_path_readonly(vm_id);
     ensure_parent_dir(&dst);
-    buf.save_with_format(&dst, ImageFormat::Png)
-        .map_err(|e| format!("保存虚拟机图标失败：{}", e))
+    let tmp = dst.with_extension(format!(
+        "png.{}.tmp",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        image::codecs::png::PngEncoder::new(&mut f)
+            .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "{}: {}",
+            tr("保存虚拟机图标失败", "Failed to save VM icon"),
+            e
+        ));
+    }
+    if let Err(e) = win_api::atomic_replace_file(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "{}: {}",
+            tr("替换虚拟机图标失败", "Failed to replace VM icon"),
+            e
+        ));
+    }
+    Ok(())
 }
 
 /// 删除虚拟机自定义图标图片（纯删除，不触发建目录）
@@ -856,9 +905,56 @@ fn load_store_from_path(path: &Path) -> StoreLoadOutcome {
     StoreLoadOutcome { store, warning }
 }
 
+/// 将磁盘中由外部进程（桌面快捷方式/托盘 CLI）更新过的易变启动元数据合并到目标配置中，
+/// 防止后台驻留的主进程保存界面偏好或更新时间戳时把最新的 `last_launched_ts` / `last_ip` 全量覆写抹掉。
+fn merge_external_launch_meta(target: &mut AppStore, disk: &AppStore) -> bool {
+    let mut changed = false;
+    for vm in &mut target.vms {
+        let Some(disk_vm) = disk.vms.iter().find(|d| d.id == vm.id) else {
+            continue;
+        };
+        // 仅基于双方共同存在的应用判断磁盘是否存在更新的外部启动记录，避免主界面刚删除最近启动应用后误用磁盘旧 IP 覆盖内存新 IP
+        let mut any_shared_app_advanced = false;
+        for app in &mut vm.published_apps {
+            if let Some(disk_app) = disk_vm
+                .published_apps
+                .iter()
+                .find(|da| da.alias == app.alias)
+            {
+                if disk_app.last_launched_ts > app.last_launched_ts {
+                    app.last_launched_ts = disk_app.last_launched_ts;
+                    any_shared_app_advanced = true;
+                    changed = true;
+                }
+            }
+        }
+        let disk_ip = disk_vm.last_ip.trim();
+        if !disk_ip.is_empty()
+            && ((any_shared_app_advanced && vm.last_ip != disk_ip)
+                || vm.last_ip.trim().is_empty())
+        {
+            vm.last_ip = disk_ip.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 轻量从磁盘 `store.json` 同步外部快捷方式/托盘进程写入的 `last_launched_ts` 与 `last_ip` 到主程序内存（不走 DPAPI 解密）
+pub fn sync_external_launch_meta(store: &mut AppStore) -> bool {
+    let path = root_dir_cached().join("store.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(disk) = serde_json::from_str::<AppStore>(&raw) else {
+        return false;
+    };
+    merge_external_launch_meta(store, &disk)
+}
+
 pub fn save_store(store: &AppStore) -> Result<(), String> {
     let _proc_lock = win_api::NamedMutexLock::acquire(STORE_IO_MUTEX_NAME, STORE_IO_MUTEX_TIMEOUT_MS);
-    save_store_to_path(store, &root_dir_cached().join("store.json"))
+    save_store_to_path_with_merge(store, &root_dir_cached().join("store.json"), true)
 }
 
 /// 在跨进程互斥锁保护下执行「读取最新配置 -> 就地修改 -> 原子写回」，防止桌面快捷方式与主程序并发覆写 `store.json`
@@ -870,14 +966,30 @@ where
     let path = root_dir_cached().join("store.json");
     let mut store = load_store_from_path(&path).store;
     if mutate(&mut store) {
-        save_store_to_path(&store, &path)?;
+        save_store_to_path_with_merge(&store, &path, false)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn save_store_to_path(store: &AppStore, path: &Path) -> Result<(), String> {
+    save_store_to_path_with_merge(store, path, false)
+}
+
+fn save_store_to_path_with_merge(
+    store: &AppStore,
+    path: &Path,
+    merge_disk_launch_meta: bool,
+) -> Result<(), String> {
     let _io_guard = store_io_lock().lock();
     let mut persisted = store.clone();
+    if merge_disk_launch_meta {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(disk) = serde_json::from_str::<AppStore>(&raw) {
+                let _ = merge_external_launch_meta(&mut persisted, &disk);
+            }
+        }
+    }
     for vm in &mut persisted.vms {
         if vm.password.is_empty() {
             vm.password_enc = None;
@@ -1219,5 +1331,52 @@ mod tests {
             assert!(ico_path_readonly(vm_id, bad_alias).starts_with(&sandbox));
             assert!(rdp_path_readonly(vm_id, bad_alias).starts_with(&sandbox));
         }
+    }
+
+    #[test]
+    fn test_merge_external_launch_meta_preserves_newer_cli_writes() {
+        let mut mem = AppStore::default();
+        let mut vm = VmRecord::from_vmx("Win10".into(), r"D:\w10.vmx".into(), "Win10".into());
+        vm.last_ip = "192.168.1.10".into();
+        vm.published_apps.push(crate::model::PublishedApp {
+            alias: "QQ".into(),
+            name: "QQ".into(),
+            path: r"C:\QQ.exe".into(),
+            icon_png_b64: None,
+            pinned: true,
+            last_launched_ts: 1000,
+            cmdline: String::new(),
+        });
+        let mut disk = mem.clone();
+        mem.vms.push(vm.clone());
+        let mut vm_disk = vm;
+        vm_disk.last_ip = "192.168.1.22".into();
+        vm_disk.published_apps[0].last_launched_ts = 2500;
+        disk.vms.push(vm_disk);
+
+        assert!(merge_external_launch_meta(&mut mem, &disk));
+        assert_eq!(mem.vms[0].published_apps[0].last_launched_ts, 2500);
+        assert_eq!(mem.vms[0].last_ip, "192.168.1.22");
+
+        // 若磁盘比内存旧，则不得倒退覆盖内存中的新时间戳与 IP
+        disk.vms[0].published_apps[0].last_launched_ts = 1500;
+        disk.vms[0].last_ip = "192.168.1.99".into();
+        assert!(!merge_external_launch_meta(&mut mem, &disk));
+        assert_eq!(mem.vms[0].published_apps[0].last_launched_ts, 2500);
+        assert_eq!(mem.vms[0].last_ip, "192.168.1.22");
+
+        // 若主界面刚删除了最近启动的应用（磁盘仍保留该旧应用的高时间戳），不得误用磁盘旧 IP 覆盖内存新 IP
+        disk.vms[0].published_apps.push(crate::model::PublishedApp {
+            alias: "DeletedApp".into(),
+            name: "DeletedApp".into(),
+            path: r"C:\del.exe".into(),
+            icon_png_b64: None,
+            pinned: false,
+            last_launched_ts: 9999,
+            cmdline: String::new(),
+        });
+        disk.vms[0].last_ip = "192.168.1.88".into();
+        assert!(!merge_external_launch_meta(&mut mem, &disk));
+        assert_eq!(mem.vms[0].last_ip, "192.168.1.22");
     }
 }

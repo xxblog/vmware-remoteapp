@@ -142,6 +142,9 @@ pub struct AppStore {
     /// 用户主动忽略的新版本号（如 "1.0.4"，手动检查更新仍可显示）
     #[serde(default)]
     pub skipped_update_version: String,
+    /// 是否已完成旧桌面快捷方式向固定启动副本的一次性迁移（避免每次冷启动拉起 PowerShell 扫桌面）
+    #[serde(default)]
+    pub shortcuts_migrated_to_stable: bool,
 }
 
 impl Default for AppStore {
@@ -162,6 +165,7 @@ impl Default for AppStore {
             auto_check_updates: true,
             last_update_check_ts: 0,
             skipped_update_version: String::new(),
+            shortcuts_migrated_to_stable: false,
         }
     }
 }

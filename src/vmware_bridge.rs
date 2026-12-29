@@ -816,7 +816,8 @@ $buildNum=0;[void][int]::TryParse("$($cv.CurrentBuild)",[ref]$buildNum)
 $prod="$($cv.ProductName)"
 if($buildNum -ge 22000 -and $prod -match 'Windows 10'){{$prod=$prod -replace 'Windows 10','Windows 11'}}
 $prodFull="$prod (Build $buildNum)"
-$isHome=($prod -match 'Home|家庭')
+$ed="$($cv.EditionID)"
+$isHome=(($ed -match '^Core') -or ($prod -match 'Home|家庭|家用'))
 [void]$items.Add(@{{key='os';title='Windows 版本兼容性';level=$(if($isHome){{'warn'}}else{{'ok'}});detail=$(if($isHome){{"$prodFull：家庭版默认不支持 RDP 服务端，需升级专业版/企业版"}}else{{"$prodFull（支持 RemoteApp）"}})}})
 $isAdmin=Test-VmraAdmin
 [void]$items.Add(@{{key='uac';title='管理员提权权限 (UAC)';level=$(if($isAdmin){{'ok'}}else{{'fail'}});detail=$(if($isAdmin){{'当前会话已获得管理员提权令牌，可修改注册表与防火墙'}}else{{'当前账号受 UAC 令牌过滤限制，无法一键修复或添加应用。请改用内置 Administrator，或在虚拟机管理员终端开启 LocalAccountTokenFilterPolicy=1'}})}})
@@ -1279,8 +1280,8 @@ pub fn guest_publish_apps_batch(
 }
 
 /// 快速路径回退缓存 IP 的 ARP/MAC 归属核验：
-/// 若 `.vmx` 存在已知网卡 MAC，必须拒绝任何 MAC 冲突条目，并且仅在 ARP 表中明确命中本虚拟机 MAC 时才放行；
-/// 无法通过 ARP 证实归属时返回 `None`，交由慢速唤醒路径通过 VMware Tools 获取实时 IP，避免 DHCP 重分配导致连错主机。
+/// 若 `.vmx` 存在已知网卡 MAC，必须拒绝任何 MAC 冲突条目，并且仅在 ARP 表中明确命中 `(last_ip, 任一本机 MAC)` 时才放行
+/// （同时兼容 NAT + Host-Only 双网卡虚拟机）；无法通过 ARP 证实归属时返回 `None`，交由慢速唤醒路径通过 VMware Tools 获取实时 IP。
 fn verify_quick_fallback_ip_with_arp(
     vm_macs: &[String],
     arp_rows: &[(String, String)],
@@ -1296,12 +1297,10 @@ fn verify_quick_fallback_ip_with_arp(
     if arp_ip_conflicts_with_macs(vm_macs, arp_rows, clean) {
         return None;
     }
-    let matched_ip = lookup_ip_by_macs(vm_macs, arp_rows)?;
-    if matched_ip == clean {
-        Some(matched_ip)
-    } else {
-        None
-    }
+    let ip_belongs_to_vm = arp_rows
+        .iter()
+        .any(|(ip, mac)| ip == clean && vm_macs.iter().any(|m| m == mac));
+    ip_belongs_to_vm.then(|| clean.to_string())
 }
 
 /// 快速检查目标 VM 是否已在运行且 RDP 端口立即可用（核实归属防 IP 漂移错连）
@@ -1335,6 +1334,30 @@ pub fn quick_check_vm_ready_ip(custom_vmrun: &str, vm: &VmRecord) -> Option<Stri
     None
 }
 
+/// 唤醒等待的结构化阶段（替代脆弱的子串匹配，供快捷方式进度浮窗三阶段步骤条精确驱动）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeStage {
+    Waking,
+    WaitingNetwork,
+    Launching,
+}
+
+impl WakeStage {
+    pub fn step_index(self) -> usize {
+        match self {
+            Self::Waking => 0,
+            Self::WaitingNetwork => 1,
+            Self::Launching => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WakeProgress {
+    pub stage: WakeStage,
+    pub message: String,
+}
+
 /// 自动唤醒 VMware 虚拟机并等待目标 RDP 端口就绪，返回最新验证过的 Guest IP（薄泛型壳避免多份单态化膨胀）
 pub fn ensure_vm_awake_and_get_ip<F>(
     custom_vmrun: &str,
@@ -1343,7 +1366,7 @@ pub fn ensure_vm_awake_and_get_ip<F>(
     mut on_progress: F,
 ) -> Result<String, String>
 where
-    F: FnMut(String),
+    F: FnMut(WakeProgress),
 {
     ensure_vm_awake_and_get_ip_impl(custom_vmrun, vm, cancel, &mut on_progress)
 }
@@ -1352,7 +1375,7 @@ fn ensure_vm_awake_and_get_ip_impl(
     custom_vmrun: &str,
     vm: &VmRecord,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(WakeProgress),
 ) -> Result<String, String> {
     let is_cancelled = || {
         cancel
@@ -1362,11 +1385,20 @@ fn ensure_vm_awake_and_get_ip_impl(
     };
 
     if !Path::new(&vm.vmx_path).exists() {
-        return Err(format!("虚拟机配置文件不存在：{}", vm.vmx_path));
+        return Err(if crate::i18n::is_en() {
+            format!("VM configuration file not found: {}", vm.vmx_path)
+        } else {
+            format!("虚拟机配置文件不存在：{}", vm.vmx_path)
+        });
     }
 
-    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)
-        .ok_or_else(|| "未找到 VMware vmrun.exe，请确认已安装 VMware Workstation 或 Player".to_string())?;
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun).ok_or_else(|| {
+        tr(
+            "未找到 VMware vmrun.exe，请确认已安装 VMware Workstation 或 Player",
+            "VMware vmrun.exe not found. Please ensure VMware Workstation or Player is installed.",
+        )
+        .to_string()
+    })?;
 
     // 进入唤醒循环前单次预读取 .vmx 网卡 MAC，避免循环内反复读盘
     let vm_macs = read_vmx_meta(&vm.vmx_path)
@@ -1382,25 +1414,45 @@ fn ensure_vm_awake_and_get_ip_impl(
             query_guest_ip_with_macs(&vmrun, drv, &vm.vmx_path, Some(vm_macs.as_slice()))
         {
             if is_tcp_open(&live_ip, vm.rdp_port, 500) {
+                on_progress(WakeProgress {
+                    stage: WakeStage::Launching,
+                    message: if crate::i18n::is_en() {
+                        format!("VM '{}' ready ({}:{}), launching...", vm.name, live_ip, vm.rdp_port)
+                    } else {
+                        format!("「{}」已就绪（{}:{}），正在拉起...", vm.name, live_ip, vm.rdp_port)
+                    },
+                });
                 return Ok(live_ip);
             }
         }
     } else {
         if is_cancelled() {
-            return Err("已取消启动".into());
+            return Err(tr("已取消启动", "Launch cancelled").into());
         }
-        on_progress(format!(
-            "正在{}唤醒虚拟机「{}」...",
-            if vm.headless_wake { "后台无头" } else { "前台窗口" },
-            vm.name
-        ));
+        on_progress(WakeProgress {
+            stage: WakeStage::Waking,
+            message: if crate::i18n::is_en() {
+                format!(
+                    "Waking VM '{}' ({})...",
+                    vm.name,
+                    if vm.headless_wake { "headless" } else { "windowed" }
+                )
+            } else {
+                format!(
+                    "正在{}唤醒虚拟机「{}」...",
+                    if vm.headless_wake { "后台无头" } else { "前台窗口" },
+                    vm.name
+                )
+            },
+        });
         let mode = if vm.headless_wake { "nogui" } else { "gui" };
         let mut cmd = vmrun_base_cmd(&vmrun, drv);
         cmd.args(["start", &vm.vmx_path, mode]);
         let (ok, stdout, stderr) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(45))?;
         if !ok {
             return Err(format!(
-                "VMware 启动失败: {}",
+                "{}: {}",
+                tr("VMware 启动失败", "VMware start failed"),
                 format_vmrun_error(&vmrun, &stdout, &stderr)
             ));
         }
@@ -1415,7 +1467,7 @@ fn ensure_vm_awake_and_get_ip_impl(
 
     while start.elapsed() < timeout {
         if is_cancelled() {
-            return Err("已取消唤醒等待".into());
+            return Err(tr("已取消唤醒等待", "Wake wait cancelled").into());
         }
         if let Some(ip) = query_guest_ip_via_vmrun(&vmrun, drv, &vm.vmx_path) {
             current_ip = ip;
@@ -1447,28 +1499,62 @@ fn ensure_vm_awake_and_get_ip_impl(
             }
         }
         if !current_ip.is_empty() && is_tcp_open(&current_ip, vm.rdp_port, 700) {
+            on_progress(WakeProgress {
+                stage: WakeStage::Launching,
+                message: if crate::i18n::is_en() {
+                    format!("Network ready ({}:{}), launching...", current_ip, vm.rdp_port)
+                } else {
+                    format!("网络已就绪（{}:{}），正在拉起应用...", current_ip, vm.rdp_port)
+                },
+            });
             thread::sleep(Duration::from_millis(500));
             return Ok(current_ip);
         }
-        on_progress(format!(
-            "等待「{}」网络与 RDP({}) 就绪 ({}/{}s) IP: {}...",
-            vm.name,
-            vm.rdp_port,
-            start.elapsed().as_secs().min(effective_secs as u64),
-            effective_secs,
-            if current_ip.is_empty() {
-                "获取中"
+        let elapsed_secs = start.elapsed().as_secs().min(effective_secs as u64);
+        on_progress(WakeProgress {
+            stage: WakeStage::WaitingNetwork,
+            message: if crate::i18n::is_en() {
+                format!(
+                    "Waiting for '{}' network & RDP({}) ({}/{}s) IP: {}...",
+                    vm.name,
+                    vm.rdp_port,
+                    elapsed_secs,
+                    effective_secs,
+                    if current_ip.is_empty() {
+                        "resolving"
+                    } else {
+                        &current_ip
+                    }
+                )
             } else {
-                &current_ip
-            }
-        ));
+                format!(
+                    "等待「{}」网络与 RDP({}) 就绪 ({}/{}s) IP: {}...",
+                    vm.name,
+                    vm.rdp_port,
+                    elapsed_secs,
+                    effective_secs,
+                    if current_ip.is_empty() {
+                        "获取中"
+                    } else {
+                        &current_ip
+                    }
+                )
+            },
+        });
         thread::sleep(Duration::from_millis(1000));
     }
 
-    Err(format!(
-        "等待虚拟机「{}」就绪超时（{}s），请检查 VMware Tools 运行状态与防火墙 TCP {} 端口。",
-        vm.name, effective_secs, vm.rdp_port
-    ))
+    Err(if crate::i18n::is_en() {
+        format!(
+            "Timed out waiting for '{}' ({}s). Check VMware Tools and inbound firewall TCP port {}.",
+            vm.name, effective_secs, vm.rdp_port
+        )
+    } else {
+        format!(
+            "等待虚拟机「{}」就绪超时（{}s），请检查 VMware Tools 运行状态与防火墙 TCP {} 端口。",
+            vm.name, effective_secs, vm.rdp_port
+        )
+    })
 }
 
 /// 开机后后台静默等待 Guest IP 就绪（最多 45 秒，拿到立刻返回，供 UI 异步刷新 IP）
@@ -1621,15 +1707,26 @@ fn run_guest_ps_and_fetch(
     timeout: Duration,
 ) -> Result<String, String> {
     if vm.username.trim().is_empty() {
-        return Err("请先填写虚拟机的 Windows 管理员用户名（用于 VMware Tools 免客户端直通）".into());
+        return Err(tr(
+            "请先填写虚拟机的 Windows 管理员用户名（用于 VMware Tools 免客户端直通）",
+            "Please enter the guest Windows administrator username first (required for VMware Tools).",
+        )
+        .into());
     }
     if vm.password.is_empty() {
-        return Err(
-            "请先在「设置」填写虚拟机管理员密码（VMware Tools 默认禁止空密码直通）".into(),
-        );
+        return Err(tr(
+            "请先在「设置」填写虚拟机管理员密码（VMware Tools 默认禁止空密码直通）",
+            "Please enter the guest administrator password in Settings (VMware Tools blocks empty passwords).",
+        )
+        .into());
     }
-    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun)
-        .ok_or_else(|| "未找到 VMware vmrun.exe，请确认本机已安装 VMware Workstation 或 Player".to_string())?;
+    let (vmrun, drv) = locate_vmrun_with_type(custom_vmrun).ok_or_else(|| {
+        tr(
+            "未找到 VMware vmrun.exe，请确认本机已安装 VMware Workstation 或 Player",
+            "VMware vmrun.exe not found. Please ensure VMware Workstation or Player is installed.",
+        )
+        .to_string()
+    })?;
 
     let stamp = &uuid::Uuid::new_v4().to_string()[..8];
     let host_ps = std::env::temp_dir().join(format!("vmra_{}.ps1", stamp));
@@ -1656,7 +1753,11 @@ fn run_guest_ps_and_fetch(
     let (ok_in, out_in, err_in) = copy_in_res?;
     if !ok_in {
         return Err(format!(
-            "无法直通虚拟机（请确认虚拟机已开机、已安装 VMware Tools 且账号密码正确）：{}",
+            "{}: {}",
+            tr(
+                "无法直通虚拟机（请确认虚拟机已开机、已安装 VMware Tools 且账号密码正确）",
+                "Cannot reach guest VM (ensure it is powered on, VMware Tools is installed, and credentials are correct)",
+            ),
             format_vmrun_error(&vmrun, &out_in, &err_in)
         ));
     }
@@ -1713,7 +1814,8 @@ fn run_guest_ps_and_fetch(
     if !ok_out {
         let _ = fs::remove_file(&host_out);
         return Err(format!(
-            "未能从虚拟机拉取执行结果：{}",
+            "{}: {}",
+            tr("未能从虚拟机拉取执行结果", "Failed to fetch script output from guest VM"),
             format_cmd_error(&out_out, &err_out)
         ));
     }
@@ -2638,6 +2740,17 @@ Interface: 192.168.184.1 --- 0x13
         assert_eq!(
             verify_quick_fallback_ip_with_arp(&[], &arp_missing, "192.168.1.10").as_deref(),
             Some("192.168.1.10")
+        );
+
+        // 双网卡（NAT + Host-Only）场景：第二张网卡对应的 last_ip 也应精准命中放行
+        let dual_macs = vec!["0050563badb5".to_string(), "000c297b33b0".to_string()];
+        let dual_arp = vec![
+            ("192.168.184.10".into(), "0050563badb5".into()),
+            ("192.168.56.20".into(), "000c297b33b0".into()),
+        ];
+        assert_eq!(
+            verify_quick_fallback_ip_with_arp(&dual_macs, &dual_arp, "192.168.56.20").as_deref(),
+            Some("192.168.56.20")
         );
     }
 }

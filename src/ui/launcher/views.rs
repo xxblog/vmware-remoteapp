@@ -18,6 +18,7 @@ pub(super) struct LauncherRenderCtx<'a> {
     pub single_vm_id: Option<&'a str>,
     pub multi_mode: bool,
     pub pointer_pos: Option<egui::Pos2>,
+    pub scroll_to_selected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +230,13 @@ pub(super) fn ui_render_list_view(
                     egui::vec2(total_w, LIST_ROW_HEIGHT),
                     egui::Sense::click(),
                 );
+                if render_ctx.scroll_to_selected {
+                    let vm = &app.store.vms[e.vm_idx];
+                    let pa = &vm.published_apps[e.app_idx];
+                    if is_entry_selected(app, render_ctx.single_vm_id, vm, pa) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                }
                 let popup_id = {
                     let vm = &app.store.vms[e.vm_idx];
                     let pa = &vm.published_apps[e.app_idx];
@@ -461,6 +469,15 @@ pub(super) fn ui_render_grid_view(
                     egui::vec2(avail_w, GRID_CARD_HEIGHT),
                     egui::Sense::hover(),
                 );
+                if render_ctx.scroll_to_selected
+                    && row.iter().any(|&e| {
+                        let vm = &app.store.vms[e.vm_idx];
+                        let pa = &vm.published_apps[e.app_idx];
+                        is_entry_selected(app, render_ctx.single_vm_id, vm, pa)
+                    })
+                {
+                    ui.scroll_to_rect(row_rect, None);
+                }
                 let row_visible = ui.is_rect_visible(row_rect);
 
                 for (c_idx, &e) in row.iter().enumerate() {

@@ -9,6 +9,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=PROFILE");
 
     let out_dir = match env::var("OUT_DIR") {
         Ok(v) => PathBuf::from(v),
@@ -31,21 +32,38 @@ fn main() {
 
     let ico_path = out_dir.join("vmra_app.ico");
     let ico_running_path = out_dir.join("vmra_app_running.ico");
+    let manifest_path = out_dir.join("vmra_app.manifest");
     let rc_path = out_dir.join("vmra_app.rc");
     let res_path = out_dir.join("vmra_app.res");
 
-    // 覆盖 Windows 100%~200% DPI 常见托盘/窗口/快捷方式尺寸（含 20px 与 24px 托盘原生帧）
-    let icon_sizes = &[16, 20, 24, 32, 48, 64, 128];
+    // 覆盖 Windows 100%~200% DPI 常见托盘/窗口/桌面快捷方式尺寸（裁剪 128px 未压缩 DIB 帧可无痛瘦身 ~68 KB）
+    let icon_sizes = &[16, 20, 24, 32, 48, 64];
     let ico_bytes = build_multi_res_ico(icon_sizes, Some(&window_rgba), false);
     if let Err(e) = fs::write(&ico_path, &ico_bytes) {
         println!("cargo:warning=写入应用图标 .ico 失败: {}", e);
         return;
     }
 
-    // 资源 ID = 2：带右下角绿色播放三角 ▶ 角标的「虚拟机运行中」托盘图标
-    let ico_running_bytes = build_multi_res_ico(&[16, 20, 24, 32, 48, 64], None, true);
+    // 资源 ID = 2：带右下角绿色播放三角 ▶ 角标的「虚拟机运行中」托盘图标（仅托盘使用，覆盖 100%~200% DPI 原生帧）
+    let ico_running_bytes = build_multi_res_ico(&[16, 20, 24, 32], None, true);
     if let Err(e) = fs::write(&ico_running_path, &ico_running_bytes) {
         println!("cargo:warning=写入运行态托盘图标 .ico 失败: {}", e);
+        return;
+    }
+
+    // 嵌入标准 Per-Monitor V2 DPI 清单，确保主窗口建起前的原生诊断 MessageBoxW 在高分屏上也清晰锐利
+    let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+    if let Err(e) = fs::write(&manifest_path, manifest_xml) {
+        println!("cargo:warning=写入 DPI 清单 .manifest 失败: {}", e);
         return;
     }
 
@@ -68,6 +86,7 @@ fn main() {
     let rc_content = format!(
         "1 ICON \"vmra_app.ico\"\r\n\
          2 ICON \"vmra_app_running.ico\"\r\n\
+         1 24 \"vmra_app.manifest\"\r\n\
          \r\n\
          1 VERSIONINFO\r\n\
          FILEVERSION {maj},{min},{pat},0\r\n\
@@ -105,6 +124,16 @@ fn main() {
     if let Err(e) = fs::write(&rc_path, rc_content) {
         println!("cargo:warning=写入资源脚本 .rc 失败: {}", e);
         return;
+    }
+
+    if env::var("PROFILE").as_deref() == Ok("release")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // 仅对 Release 主二进制启用 MSVC 深度 COMDAT 函数折叠与剥离调试目录，不干扰 cargo test 增量链接
+        println!("cargo:rustc-link-arg-bin=vmware-remoteapp=/INCREMENTAL:NO");
+        println!("cargo:rustc-link-arg-bin=vmware-remoteapp=/OPT:REF");
+        println!("cargo:rustc-link-arg-bin=vmware-remoteapp=/OPT:ICF=5");
+        println!("cargo:rustc-link-arg-bin=vmware-remoteapp=/DEBUG:NONE");
     }
 
     let Some(rc_exe) = locate_rc_exe() else {

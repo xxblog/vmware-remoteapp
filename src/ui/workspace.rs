@@ -1011,7 +1011,8 @@ fn ui_vmrun_path_card(
     draft: &mut SettingsDraft,
 ) -> bool {
     let mut redetect_req = false;
-    let show_vmrun_edit = app.vmrun_editing_path || app.cached_vmrun_detect.is_none();
+    let show_vmrun_edit =
+        app.vmrun_editing_path || (app.vmrun_detect_ready && app.cached_vmrun_detect.is_none());
 
     card_frame(
         ui,
@@ -1063,44 +1064,44 @@ fn ui_vmrun_path_card(
             );
             ui.add_space(6.0);
             let has_vix_warn = app.cached_vmrun_warning.is_some();
+            let detecting = !app.vmrun_detect_ready && app.cached_vmrun_detect.is_none();
+            let (dot_color, text_color) = if detecting {
+                (CmdPalette::TEXT_3, CmdPalette::TEXT_3)
+            } else if app.cached_vmrun_detect.is_some() && !has_vix_warn {
+                (CmdPalette::GREEN, CmdPalette::TEXT_2)
+            } else {
+                (CmdPalette::AMBER, CmdPalette::AMBER)
+            };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dr, _) =
                     ui.allocate_exact_size(egui::vec2(7.0, 15.0), egui::Sense::hover());
-                ui.painter().circle_filled(
-                    dr.center(),
-                    2.8,
-                    if app.cached_vmrun_detect.is_some() && !has_vix_warn {
-                        CmdPalette::GREEN
-                    } else {
-                        CmdPalette::AMBER
-                    },
-                );
-                let status = match app.cached_vmrun_detect {
-                    Some((ref p, drv)) => {
-                        let drv_label = match drv {
-                            "ws" => "VMware Workstation",
-                            "player" => "VMware Player",
-                            other => other,
-                        };
-                        format!("{} · {}", drv_label, p)
+                ui.painter().circle_filled(dr.center(), 2.8, dot_color);
+                let status = if detecting {
+                    tr("正在检测 VMware 安装路径...", "Detecting VMware installation...").into()
+                } else {
+                    match app.cached_vmrun_detect {
+                        Some((ref p, drv)) => {
+                            let drv_label = match drv {
+                                "ws" => "VMware Workstation",
+                                "player" => "VMware Player",
+                                other => other,
+                            };
+                            format!("{} · {}", drv_label, p)
+                        }
+                        None => tr(
+                            "未自动检测到 vmrun.exe，请手动指定路径",
+                            "vmrun.exe not found automatically; please specify its path",
+                        )
+                        .into(),
                     }
-                    None => tr(
-                        "未自动检测到 vmrun.exe，请手动指定路径",
-                        "vmrun.exe not found automatically; please specify its path",
-                    )
-                    .into(),
                 };
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(status)
                             .monospace()
                             .size(11.0)
-                            .color(if app.cached_vmrun_detect.is_some() && !has_vix_warn {
-                                CmdPalette::TEXT_2
-                            } else {
-                                CmdPalette::AMBER
-                            }),
+                            .color(text_color),
                     )
                     .truncate(),
                 );

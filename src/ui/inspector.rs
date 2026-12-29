@@ -305,7 +305,11 @@ fn apply_inspector_action(
             let vm = &app.store.vms[vm_idx];
             let pa = &vm.published_apps[app_idx];
             app.confirm_dialog = Some(ConfirmAction::DeleteApps {
-                summary: format!("「{}」", pa.name),
+                summary: if i18n::is_en() {
+                    format!("'{}'", pa.name)
+                } else {
+                    format!("「{}」", pa.name)
+                },
                 groups: vec![(vm.id.clone(), vec![pa.alias.clone()])],
             });
         }

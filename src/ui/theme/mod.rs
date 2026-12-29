@@ -34,7 +34,9 @@ pub fn load_png_texture(
     key: &str,
     bytes: &[u8],
 ) -> Option<egui::TextureHandle> {
-    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
     let (w, h) = rgba.dimensions();
     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
     Some(ctx.load_texture(key.to_string(), img, egui::TextureOptions::LINEAR))

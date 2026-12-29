@@ -515,6 +515,7 @@ enum WorkerMsg {
         vm_id: String,
         app_alias: Option<String>,
         new_ip: Option<String>,
+        sign_warning: Option<String>,
         res: Result<String, String>,
     },
     RdpSignSetupDone(Result<rdp_engine::RdpSignCertInfo, String>),
@@ -580,6 +581,7 @@ pub struct VmraCompanionApp {
     pub scanned_cache: Vec<ScannedVm>,
     pub cached_vmrun_detect: Option<(String, &'static str)>,
     pub cached_vmrun_warning: Option<String>,
+    pub vmrun_detect_ready: bool,
 
     // Command 曜石布局状态
     pub rail_expanded: bool,
@@ -790,6 +792,7 @@ fn build_lightweight_launch_store(store: &AppStore, vm: &VmRecord) -> AppStore {
         auto_check_updates: store.auto_check_updates,
         last_update_check_ts: store.last_update_check_ts,
         skipped_update_version: store.skipped_update_version.clone(),
+        shortcuts_migrated_to_stable: store.shortcuts_migrated_to_stable,
     }
 }
 
@@ -868,17 +871,20 @@ impl VmraCompanionApp {
         let window_cloak = attach_command_window_cloak(cc);
         apply_command_theme(&cc.egui_ctx);
         let mut store = outcome.store;
-        let cached_vmrun_detect = vmware_bridge::locate_vmrun_with_type(&store.custom_vmrun_path);
-        let cached_vmrun_warning = cached_vmrun_detect
-            .as_ref()
-            .and_then(|(p, _)| vmware_bridge::check_vmrun_vix_warning(p));
+        // 冷启动不在主 UI 线程同步扫描注册表/系统进程/PATH，延后至下方后台异步探测以加速首帧显示
+        let cached_vmrun_detect = None;
+        let cached_vmrun_warning = None;
         let (tx, rx) = mpsc::channel();
 
         // 开机自启持久化自愈
         let mut autostart_sync_warn: Option<String> = None;
         if store.autostart_enabled {
             if let Err(e) = win_api::sync_windows_autostart(true) {
-                autostart_sync_warn = Some(format!("开机自启路径校准失败：{}", e));
+                autostart_sync_warn = Some(if i18n::is_en() {
+                    format!("Failed to calibrate Windows startup entry: {}", e)
+                } else {
+                    format!("开机自启路径校准失败：{}", e)
+                });
             }
         } else if win_api::is_windows_autostart_registered() {
             store.autostart_enabled = true;
@@ -934,6 +940,7 @@ impl VmraCompanionApp {
             scanned_cache: Vec::new(),
             cached_vmrun_detect,
             cached_vmrun_warning,
+            vmrun_detect_ready: false,
             rail_expanded,
             show_inspector: true,
             narrow_inspector_open: false,
@@ -997,21 +1004,19 @@ impl VmraCompanionApp {
         if let Some(warn) = autostart_sync_warn {
             app.push_log(LogLevel::Warn, warn);
         }
-        if let Some(warn) = app.cached_vmrun_warning.clone() {
-            app.push_log(LogLevel::Warn, warn);
-        }
-        // 启动时后台静默迁移桌面上可能指向旧路径的快捷方式到固定副本（零阻塞主线程）
-        {
+        // 异步探测 vmrun.exe 与 VIX 运行库，避免主线程首帧阻塞
+        let custom_vmrun = app.store.custom_vmrun_path.clone();
+        app.refresh_vmrun_detect_cache_async(custom_vmrun, cc.egui_ctx.clone());
+        // 仅在固定启动副本已就绪且尚未完成一次性迁移时后台预检旧版桌面快捷方式（纯 Rust 预检，无需迁移时 0 PowerShell 进程）
+        if !app.store.shortcuts_migrated_to_stable && store::stable_launcher_exe_path().is_file() {
             let tx_mig = app.tx.clone();
             let ctx_mig = cc.egui_ctx.clone();
             let vis_mig = app.main_window_visible.clone();
             let hwnd_mig = app.main_hwnd;
             thread::spawn(move || {
                 if let Ok(cnt) = rdp_engine::migrate_desktop_shortcuts_to_stable_exe() {
-                    if cnt > 0 {
-                        let _ = tx_mig.send(WorkerMsg::ShortcutsMigrated(cnt));
-                        win_api::wake_ui_for_state_event(&ctx_mig, &vis_mig, hwnd_mig);
-                    }
+                    let _ = tx_mig.send(WorkerMsg::ShortcutsMigrated(cnt));
+                    win_api::wake_ui_for_state_event(&ctx_mig, &vis_mig, hwnd_mig);
                 }
             });
         }
@@ -1186,7 +1191,10 @@ impl VmraCompanionApp {
         match store::save_store(&self.store) {
             Ok(()) => true,
             Err(e) => {
-                self.push_log(LogLevel::Error, format!("保存配置失败：{}", e));
+                self.push_log(
+                    LogLevel::Error,
+                    format!("{}: {}", tr("保存配置失败", "Failed to save configuration"), e),
+                );
                 false
             }
         }
@@ -2449,8 +2457,8 @@ impl VmraCompanionApp {
                 &store_snap.custom_vmrun_path,
                 &vm,
                 None,
-                move |msg| {
-                    let _ = tx_p.send(WorkerMsg::Progress(msg));
+                move |prog| {
+                    let _ = tx_p.send(WorkerMsg::Progress(prog.message));
                     win_api::request_repaint_if_visible(&ctx_p, &vis_progress, hwnd_progress);
                 },
             );
@@ -2458,42 +2466,53 @@ impl VmraCompanionApp {
                 Ok(ip) => match kind {
                     LaunchKind::RemoteApp(app) => {
                         let alias = app.alias.clone();
-                        let r = rdp_engine::launch_app(&store_snap, &vm, &ip, &app).map(|_| {
-                            if i18n::is_en() {
-                                format!(
-                                    "Launched '{}' ({} · {}:{})",
-                                    app.name, vm.name, ip, vm.rdp_port
-                                )
-                            } else {
-                                format!(
-                                    "已无缝启动「{}」({} · {}:{})",
-                                    app.name, vm.name, ip, vm.rdp_port
-                                )
-                            }
-                        });
+                        let (res, sign_warning) = match rdp_engine::launch_app(&store_snap, &vm, &ip, &app) {
+                            Ok(outcome) => (
+                                Ok(if i18n::is_en() {
+                                    format!(
+                                        "Launched '{}' ({} · {}:{})",
+                                        app.name, vm.name, ip, vm.rdp_port
+                                    )
+                                } else {
+                                    format!(
+                                        "已无缝启动「{}」({} · {}:{})",
+                                        app.name, vm.name, ip, vm.rdp_port
+                                    )
+                                }),
+                                outcome.sign_warning,
+                            ),
+                            Err(e) => (Err(e), None),
+                        };
                         WorkerMsg::LaunchDone {
                             vm_id: vm.id,
                             app_alias: Some(alias),
                             new_ip: Some(ip),
-                            res: r,
+                            sign_warning,
+                            res,
                         }
                     }
                     LaunchKind::FullDesktop => {
-                        let r = rdp_engine::launch_full_desktop(&store_snap, &vm, &ip).map(|_| {
-                            if i18n::is_en() {
-                                format!(
-                                    "Opened full desktop of '{}' ({}:{})",
-                                    vm.name, ip, vm.rdp_port
-                                )
-                            } else {
-                                format!("已打开「{}」完整桌面 ({}:{})", vm.name, ip, vm.rdp_port)
-                            }
-                        });
+                        let (res, sign_warning) =
+                            match rdp_engine::launch_full_desktop(&store_snap, &vm, &ip) {
+                                Ok(outcome) => (
+                                    Ok(if i18n::is_en() {
+                                        format!(
+                                            "Opened full desktop of '{}' ({}:{})",
+                                            vm.name, ip, vm.rdp_port
+                                        )
+                                    } else {
+                                        format!("已打开「{}」完整桌面 ({}:{})", vm.name, ip, vm.rdp_port)
+                                    }),
+                                    outcome.sign_warning,
+                                ),
+                                Err(e) => (Err(e), None),
+                            };
                         WorkerMsg::LaunchDone {
                             vm_id: vm.id,
                             app_alias: None,
                             new_ip: Some(ip),
-                            res: r,
+                            sign_warning,
+                            res,
                         }
                     }
                 },
@@ -2501,6 +2520,7 @@ impl VmraCompanionApp {
                     vm_id: vm.id,
                     app_alias: None,
                     new_ip: None,
+                    sign_warning: None,
                     res: Err(e),
                 },
             };
@@ -2902,6 +2922,7 @@ impl VmraCompanionApp {
         vm_id: String,
         app_alias: Option<String>,
         new_ip: Option<String>,
+        sign_warning: Option<String>,
         res: Result<String, String>,
     ) {
         self.jobs.dec_vm(&vm_id);
@@ -2932,6 +2953,9 @@ impl VmraCompanionApp {
                 // 给刚启动的 mstsc.exe 预留握手建连宽限，避免最短 1 分钟档位误判
                 self.idle_monitor.snooze_vm(&vm_id, 1);
                 self.push_log(LogLevel::Success, msg);
+                if let Some(warn) = sign_warning {
+                    self.push_log(LogLevel::Warn, warn);
+                }
             }
             Err(e) => self.push_log(
                 LogLevel::Error,
@@ -3033,8 +3057,9 @@ impl VmraCompanionApp {
                     vm_id,
                     app_alias,
                     new_ip,
+                    sign_warning,
                     res,
-                } => self.handle_launch_done(vm_id, app_alias, new_ip, res),
+                } => self.handle_launch_done(vm_id, app_alias, new_ip, sign_warning, res),
                 WorkerMsg::RdpSignSetupDone(res) => {
                     self.jobs.dec_global();
                     match res {
@@ -3043,16 +3068,25 @@ impl VmraCompanionApp {
                             self.store.rdp_sign_sha256 = info.sha256.clone();
                             self.store.rdp_sign_sha1 = info.sha1.clone();
                             self.save_store_checked();
+                            let short = &info.sha256[..12.min(info.sha256.len())];
                             self.push_log(
                                 LogLevel::Success,
-                                format!(
-                                    "已开启免警告自动签名（证书 SHA-256: {}...）",
-                                    &info.sha256[..12.min(info.sha256.len())]
-                                ),
+                                if i18n::is_en() {
+                                    format!("Auto-signing enabled (cert SHA-256: {}...)", short)
+                                } else {
+                                    format!("已开启免警告自动签名（证书 SHA-256: {}...）", short)
+                                },
                             );
                         }
                         Err(e) => {
-                            self.push_log(LogLevel::Warn, format!("未能开启自动签名：{}", e));
+                            self.push_log(
+                                LogLevel::Warn,
+                                format!(
+                                    "{}: {}",
+                                    tr("未能开启自动签名", "Could not enable auto-signing"),
+                                    e
+                                ),
+                            );
                         }
                     }
                 }
@@ -3066,12 +3100,20 @@ impl VmraCompanionApp {
                             self.save_store_checked();
                             self.push_log(
                                 LogLevel::Success,
-                                "已关闭自动签名并彻底清理本机签名证书与注册表信任项",
+                                tr(
+                                    "已关闭自动签名并彻底清理本机签名证书与注册表信任项",
+                                    "Auto-signing disabled and local signing certificate removed",
+                                ),
                             );
                         }
-                        Err(e) => {
-                            self.push_log(LogLevel::Error, format!("清理证书失败：{}", e));
-                        }
+                        Err(e) => self.push_log(
+                            LogLevel::Error,
+                            format!(
+                                "{}: {}",
+                                tr("清理证书失败", "Failed to remove signing certificate"),
+                                e
+                            ),
+                        ),
                     }
                 }
                 WorkerMsg::VmBadgeImageDecoded { vm_id, res } => {
@@ -3101,12 +3143,17 @@ impl VmraCompanionApp {
                     Ok(()) => {
                         self.push_log(
                             LogLevel::Success,
-                            format!("已清理宿主机中「{}」的残留 RDP 凭据", vm_name),
+                            if i18n::is_en() {
+                                format!("Cleared cached RDP credentials for '{}'", vm_name)
+                            } else {
+                                format!("已清理宿主机中「{}」的残留 RDP 凭据", vm_name)
+                            },
                         );
                     }
                     Err(e) => self.push_log(LogLevel::Error, e),
                 },
                 WorkerMsg::VmrunDetected { detected, warning } => {
+                    self.vmrun_detect_ready = true;
                     self.cached_vmrun_detect = detected;
                     self.cached_vmrun_warning = warning.clone();
                     if let Some(w) = warning {
@@ -3150,17 +3197,23 @@ impl VmraCompanionApp {
                     ),
                 },
                 WorkerMsg::ShortcutsMigrated(cnt) => {
-                    self.push_log(
-                        LogLevel::Info,
-                        if i18n::is_en() {
-                            format!(
-                                "Updated {} desktop shortcut(s) to the stable launcher path",
-                                cnt
-                            )
-                        } else {
-                            format!("已自动将 {} 个旧桌面快捷方式更新为固定启动路径", cnt)
-                        },
-                    );
+                    if !self.store.shortcuts_migrated_to_stable {
+                        self.store.shortcuts_migrated_to_stable = true;
+                        let _ = store::save_store(&self.store);
+                    }
+                    if cnt > 0 {
+                        self.push_log(
+                            LogLevel::Info,
+                            if i18n::is_en() {
+                                format!(
+                                    "Updated {} desktop shortcut(s) to the stable launcher path",
+                                    cnt
+                                )
+                            } else {
+                                format!("已自动将 {} 个旧桌面快捷方式更新为固定启动路径", cnt)
+                            },
+                        );
+                    }
                 }
                 WorkerMsg::IdleEvent(IdleMonitorEvent::ObservedState {
                     vmx_path,
@@ -3596,8 +3649,13 @@ impl VmraCompanionApp {
         }
         let focused = hwnd_visible && ctx.input(|i| i.focused);
         if focused {
-            if !self.was_focused && self.last_scan_instant.elapsed() > Duration::from_secs(15) {
-                self.scan_local_vms(ctx.clone(), true);
+            if !self.was_focused {
+                if store::sync_external_launch_meta(&mut self.store) {
+                    self.tray_dirty = true;
+                }
+                if self.last_scan_instant.elapsed() > Duration::from_secs(15) {
+                    self.scan_local_vms(ctx.clone(), true);
+                }
             }
             self.unfocused_since = None;
             self.background_trim_done = false;

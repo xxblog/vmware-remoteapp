@@ -202,7 +202,7 @@ fn parse_cli_target() -> Option<CliTarget> {
 }
 
 enum CliWorkerEvent {
-    Progress(String),
+    Progress(vmware_bridge::WakeProgress),
     Done(Result<String, String>),
 }
 
@@ -215,6 +215,7 @@ struct CliLauncherApp {
     app_item: Option<PublishedApp>,
     is_desktop: bool,
     app_icon: Option<egui::TextureHandle>,
+    stage: vmware_bridge::WakeStage,
     status: String,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -263,6 +264,7 @@ impl CliLauncherApp {
             app_item,
             is_desktop,
             app_icon,
+            stage: vmware_bridge::WakeStage::Waking,
             status: tr(
                 "正在唤醒虚拟机并等待网络就绪...",
                 "Waking VM and waiting for network...",
@@ -295,6 +297,7 @@ impl CliLauncherApp {
         let is_desktop = self.is_desktop;
         let store_snap = self.store.clone();
         self.error = None;
+        self.stage = vmware_bridge::WakeStage::Waking;
         self.status = if i18n::is_en() {
             format!("Preparing to wake '{}'...", vm.name)
         } else {
@@ -312,8 +315,8 @@ impl CliLauncherApp {
                 &store_snap.custom_vmrun_path,
                 &vm,
                 Some(cancel_c),
-                move |msg| {
-                    let _ = tx_p.send(CliWorkerEvent::Progress(msg));
+                move |prog| {
+                    let _ = tx_p.send(CliWorkerEvent::Progress(prog));
                     ctx_p.request_repaint();
                 },
             );
@@ -324,7 +327,11 @@ impl CliLauncherApp {
                     } else if let Some(ref pa) = app_item {
                         rdp_engine::launch_app(&store_snap, &vm, &ip, pa).map(|_| ip.clone())
                     } else {
-                        Err("未找到对应的 RemoteApp 配置".into())
+                        Err(tr(
+                            "未找到对应的 RemoteApp 配置",
+                            "Matching RemoteApp configuration not found",
+                        )
+                        .into())
                     };
                     if let Ok(ref ok_ip) = launch_r {
                         persist_cli_launch_meta(
@@ -341,18 +348,6 @@ impl CliLauncherApp {
             ctx.request_repaint();
         });
     }
-
-    fn current_stage(&self) -> usize {
-        if self.status.contains("RDP") || self.status.contains("端口") || self.status.contains("启动")
-        {
-            2
-        } else if self.status.contains("IP") || self.status.contains("网络") || self.status.contains("Tools")
-        {
-            1
-        } else {
-            0
-        }
-    }
 }
 
 impl eframe::App for CliLauncherApp {
@@ -367,7 +362,10 @@ impl eframe::App for CliLauncherApp {
         if let Some(ref rx) = self.rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    CliWorkerEvent::Progress(m) => self.status = m,
+                    CliWorkerEvent::Progress(p) => {
+                        self.stage = p.stage;
+                        self.status = p.message;
+                    }
                     CliWorkerEvent::Done(Ok(_)) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         return;
@@ -395,7 +393,7 @@ impl eframe::App for CliLauncherApp {
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_sz));
         }
-        let stage = self.current_stage();
+        let stage = self.stage.step_index();
 
         // 底部操作栏永久锚定在窗口底边，无论错误文案多长都绝不被挤出或裁切！
         egui::TopBottomPanel::bottom("cli_launcher_footer")
