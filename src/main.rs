@@ -20,6 +20,7 @@ use i18n::tr;
 use model::{now_unix_secs, AppStore, PublishedApp, VmRecord};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -185,6 +186,28 @@ enum CliTarget {
     FullDesktop { vm_id: String },
 }
 
+fn parse_delayed_tray_refresh_args() -> Option<(String, String)> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 4 && args[1].eq_ignore_ascii_case("--refresh-tray-delayed") {
+        return Some((args[2].clone(), args[3].clone()));
+    }
+    None
+}
+
+/// 桌面快捷方式 / 托盘启动 RemoteApp 后，派生极轻无窗后台子进程在建连后 60 秒内自动静默补刷托盘
+fn spawn_delayed_tray_refresh_helper(vm_id: &str, live_ip: &str) {
+    if vm_id.trim().is_empty() || live_ip.trim().is_empty() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--refresh-tray-delayed", vm_id, live_ip])
+        .creation_flags(win_api::CREATE_NO_WINDOW);
+    let _ = cmd.spawn();
+}
+
 fn parse_cli_target() -> Option<CliTarget> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 && args[1].eq_ignore_ascii_case("--launch") {
@@ -339,6 +362,9 @@ impl CliLauncherApp {
                             app_item.as_ref().map(|a| a.alias.as_str()),
                             ok_ip,
                         );
+                        if !is_desktop && store_snap.auto_refresh_guest_tray {
+                            spawn_delayed_tray_refresh_helper(&vm.id, ok_ip);
+                        }
                     }
                     launch_r
                 }
@@ -701,6 +727,9 @@ fn run_cli_mode(target: CliTarget) -> eframe::Result<()> {
                         app_item.as_ref().map(|a| a.alias.as_str()),
                         &live_ip,
                     );
+                    if !is_desktop && store.auto_refresh_guest_tray {
+                        spawn_delayed_tray_refresh_helper(&v.id, &live_ip);
+                    }
                     return Ok(());
                 }
             }
@@ -847,6 +876,22 @@ fn main() -> eframe::Result<()> {
     win_api::suppress_critical_error_dialogs();
     // 启动早期即按系统语言初始化文案，保证早期启动异常弹窗直接匹配用户系统语言
     i18n::set_language(i18n::AppLanguage::Auto);
+
+    if let Some((vm_id, live_ip)) = parse_delayed_tray_refresh_args() {
+        // 纯后台极轻任务：不建窗口、不初始化 OpenGL、不占单实例锁，建连后 60s 内静默补刷托盘即退出
+        let outcome = store::load_store();
+        if outcome.store.auto_refresh_guest_tray {
+            if let Some(vm) = outcome.store.vms.iter().find(|v| v.id == vm_id) {
+                vmware_bridge::run_delayed_tray_refresh_schedule(
+                    &outcome.store.custom_vmrun_path,
+                    vm,
+                    &live_ip,
+                    || true,
+                );
+            }
+        }
+        return Ok(());
+    }
 
     if let Some(target) = parse_cli_target() {
         // 快捷方式启动器使用独立 AUMID（且不加单实例锁，支持并行秒开多个 RemoteApp）

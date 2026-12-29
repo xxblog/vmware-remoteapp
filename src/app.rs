@@ -518,6 +518,11 @@ enum WorkerMsg {
         sign_warning: Option<String>,
         res: Result<String, String>,
     },
+    RdpDisconnected {
+        vm_id: String,
+        vm_name: String,
+        count: usize,
+    },
     RdpSignSetupDone(Result<rdp_engine::RdpSignCertInfo, String>),
     RdpSignUninstallDone(Result<(), String>),
     VmBadgeImageDecoded {
@@ -651,6 +656,9 @@ pub struct VmraCompanionApp {
     idle_monitor: IdleMonitorHandle,
     vmx_display_name_cache: HashMap<String, Option<String>>,
     last_idle_snapshot_sig: Option<u64>,
+    active_rdp_vm_ids: HashSet<String>,
+    last_rdp_poll_instant: Instant,
+    tray_refresh_gens: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 }
@@ -793,6 +801,7 @@ fn build_lightweight_launch_store(store: &AppStore, vm: &VmRecord) -> AppStore {
         last_update_check_ts: store.last_update_check_ts,
         skipped_update_version: store.skipped_update_version.clone(),
         shortcuts_migrated_to_stable: store.shortcuts_migrated_to_stable,
+        auto_refresh_guest_tray: store.auto_refresh_guest_tray,
     }
 }
 
@@ -994,6 +1003,9 @@ impl VmraCompanionApp {
             idle_monitor,
             vmx_display_name_cache: HashMap::new(),
             last_idle_snapshot_sig: None,
+            active_rdp_vm_ids: HashSet::new(),
+            last_rdp_poll_instant: Instant::now() - Duration::from_secs(10),
+            tray_refresh_gens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tx,
             rx,
         };
@@ -1214,6 +1226,93 @@ impl VmraCompanionApp {
             .get(&normalize_vmx_key(&vm.vmx_path))
             .copied()
             .unwrap_or(VmRunState::Stopped)
+    }
+
+    pub fn has_active_rdp(&self, vm_id: &str) -> bool {
+        self.active_rdp_vm_ids.contains(vm_id)
+    }
+
+    pub fn refresh_active_rdp_states(&mut self) {
+        self.last_rdp_poll_instant = Instant::now();
+        let endpoints = win_api::list_active_mstsc_endpoints();
+        self.active_rdp_vm_ids.clear();
+        if endpoints.is_empty() {
+            return;
+        }
+        for vm in &self.store.vms {
+            if !self.vm_run_state(vm).is_running() {
+                continue;
+            }
+            if let Ok(ip) = vm.last_ip.trim().parse::<std::net::Ipv4Addr>() {
+                if endpoints.contains(&(ip, vm.rdp_port)) {
+                    self.active_rdp_vm_ids.insert(vm.id.clone());
+                }
+            }
+        }
+    }
+
+    fn bump_tray_refresh_gen(&self, vm_id: &str) -> u64 {
+        if let Ok(mut map) = self.tray_refresh_gens.lock() {
+            let e = map.entry(vm_id.to_string()).or_insert(0);
+            *e = e.wrapping_add(1);
+            *e
+        } else {
+            0
+        }
+    }
+
+    fn schedule_delayed_tray_refresh(&self, vm: VmRecord, live_ip: String) {
+        if !self.store.auto_refresh_guest_tray
+            || vm.username.trim().is_empty()
+            || vm.password.is_empty()
+            || live_ip.trim().is_empty()
+        {
+            return;
+        }
+        let gen = self.bump_tray_refresh_gen(&vm.id);
+        let gens = self.tray_refresh_gens.clone();
+        let vm_id = vm.id.clone();
+        let custom = self.store.custom_vmrun_path.clone();
+        thread::spawn(move || {
+            vmware_bridge::run_delayed_tray_refresh_schedule(&custom, &vm, &live_ip, || {
+                gens.lock()
+                    .ok()
+                    .and_then(|m| m.get(&vm_id).copied())
+                    .map(|cur| cur == gen)
+                    .unwrap_or(false)
+            });
+        });
+    }
+
+    /// 精准断开宿主机连向指定虚拟机的 `mstsc.exe` 远程会话（不挂起、不关机）
+    pub fn disconnect_rdp_for_vm(&mut self, vm: VmRecord, ctx: egui::Context) {
+        if self.is_vm_busy(&vm.id) {
+            return;
+        }
+        self.bump_tray_refresh_gen(&vm.id);
+        self.jobs.inc_vm(&vm.id);
+        let custom = self.store.custom_vmrun_path.clone();
+        let peer_endpoints: Vec<(String, u16)> = self
+            .store
+            .vms
+            .iter()
+            .filter(|other| other.id != vm.id && self.vm_run_state(other).is_running())
+            .map(|other| (other.last_ip.clone(), other.rdp_port))
+            .collect();
+        self.spawn_worker(ctx, move |tx, _| {
+            let count = vmware_bridge::disconnect_vm_rdp_sessions(
+                &custom,
+                &vm.vmx_path,
+                &vm.last_ip,
+                vm.rdp_port,
+                &peer_endpoints,
+            );
+            let _ = tx.send(WorkerMsg::RdpDisconnected {
+                vm_id: vm.id,
+                vm_name: vm.name,
+                count,
+            });
+        });
     }
 
     pub fn is_vmx_in_library(&self, vmx_path: &str) -> bool {
@@ -1728,6 +1827,34 @@ impl VmraCompanionApp {
         }
     }
 
+    /// 立即生效并持久化「同步虚拟机托盘图标」设置（默认关闭；关闭时立即取消在途刷新）
+    pub fn set_auto_refresh_guest_tray(&mut self, enabled: bool) {
+        self.store.auto_refresh_guest_tray = enabled;
+        if !enabled {
+            if let Ok(mut map) = self.tray_refresh_gens.lock() {
+                for v in map.values_mut() {
+                    *v = v.wrapping_add(1);
+                }
+            }
+        }
+        if self.save_store_checked() {
+            self.push_log(
+                LogLevel::Info,
+                if enabled {
+                    tr(
+                        "已开启同步虚拟机托盘图标（启动应用建连后 60 秒内自动刷新托盘区）",
+                        "Sync guest tray icons enabled (auto-refreshes tray within 60s after connecting)",
+                    )
+                } else {
+                    tr(
+                        "已关闭同步虚拟机托盘图标",
+                        "Sync guest tray icons disabled",
+                    )
+                },
+            );
+        }
+    }
+
     /// 当前是否存在待用户处理的新版本提示（用于侧边栏「设置」红/蓝点提示）
     pub fn has_unskipped_update(&self) -> Option<&ReleaseUpdateInfo> {
         match &self.update_state {
@@ -2009,6 +2136,24 @@ impl VmraCompanionApp {
                     }
                 },
                 TrayEvent::BootIpReady { vm_id, ip } => self.apply_boot_ip_ready(&vm_id, ip),
+                TrayEvent::RdpDisconnected {
+                    vm_id,
+                    vm_name,
+                    count,
+                } => {
+                    self.bump_tray_refresh_gen(&vm_id);
+                    self.active_rdp_vm_ids.remove(&vm_id);
+                    if count > 0 {
+                        self.push_log(
+                            LogLevel::Info,
+                            if i18n::is_en() {
+                                format!("Tray: disconnected remote session of '{}'", vm_name)
+                            } else {
+                                format!("托盘操作：已断开「{}」的远程连接", vm_name)
+                            },
+                        );
+                    }
+                }
                 TrayEvent::BatchPowerDone(res) => match res {
                     Ok(msg) => self.push_log(LogLevel::Success, msg),
                     Err(e) => self.push_log(LogLevel::Warn, e),
@@ -2095,6 +2240,10 @@ impl VmraCompanionApp {
                 },
             );
             return;
+        }
+        if action.should_disconnect_rdp_first() {
+            self.bump_tray_refresh_gen(&vm.id);
+            self.active_rdp_vm_ids.remove(&vm.id);
         }
         let desc = match action {
             VmPowerAction::StartHeadless => tr("后台无头开机", "headless start"),
@@ -2927,9 +3076,10 @@ impl VmraCompanionApp {
     ) {
         self.jobs.dec_vm(&vm_id);
         let mut dirty = false;
+        let mut launched_remoteapp_vm: Option<(VmRecord, String)> = None;
         if let Some(vm) = self.store.vms.iter_mut().find(|v| v.id == vm_id) {
-            if let Some(ip) = new_ip {
-                vm.last_ip = ip;
+            if let Some(ref ip) = new_ip {
+                vm.last_ip = ip.clone();
                 self.power_state_epoch.fetch_add(1, Ordering::SeqCst);
                 self.state_map
                     .insert(normalize_vmx_key(&vm.vmx_path), VmRunState::Running);
@@ -2940,6 +3090,9 @@ impl VmraCompanionApp {
                     if let Some(a) = vm.published_apps.iter_mut().find(|x| x.alias == alias) {
                         a.last_launched_ts = now_unix_secs();
                         dirty = true;
+                    }
+                    if let Some(ref ip) = new_ip {
+                        launched_remoteapp_vm = Some((vm.clone(), ip.clone()));
                     }
                 }
             }
@@ -2952,6 +3105,10 @@ impl VmraCompanionApp {
             Ok(msg) => {
                 // 给刚启动的 mstsc.exe 预留握手建连宽限，避免最短 1 分钟档位误判
                 self.idle_monitor.snooze_vm(&vm_id, 1);
+                self.active_rdp_vm_ids.insert(vm_id.clone());
+                if let Some((vm_snap, live_ip)) = launched_remoteapp_vm {
+                    self.schedule_delayed_tray_refresh(vm_snap, live_ip);
+                }
                 self.push_log(LogLevel::Success, msg);
                 if let Some(warn) = sign_warning {
                     self.push_log(LogLevel::Warn, warn);
@@ -3060,6 +3217,32 @@ impl VmraCompanionApp {
                     sign_warning,
                     res,
                 } => self.handle_launch_done(vm_id, app_alias, new_ip, sign_warning, res),
+                WorkerMsg::RdpDisconnected {
+                    vm_id,
+                    vm_name,
+                    count,
+                } => {
+                    self.jobs.dec_vm(&vm_id);
+                    self.active_rdp_vm_ids.remove(&vm_id);
+                    self.refresh_active_rdp_states();
+                    self.push_log(
+                        LogLevel::Info,
+                        if count > 0 {
+                            if i18n::is_en() {
+                                format!(
+                                    "Disconnected remote session of '{}' ({} process)",
+                                    vm_name, count
+                                )
+                            } else {
+                                format!("已断开「{}」的远程连接（虚拟机仍在后台运行）", vm_name)
+                            }
+                        } else if i18n::is_en() {
+                            format!("No active remote session found for '{}'", vm_name)
+                        } else {
+                            format!("「{}」当前没有活跃的远程连接", vm_name)
+                        },
+                    );
+                }
                 WorkerMsg::RdpSignSetupDone(res) => {
                     self.jobs.dec_global();
                     match res {
@@ -3653,9 +3836,15 @@ impl VmraCompanionApp {
                 if store::sync_external_launch_meta(&mut self.store) {
                     self.tray_dirty = true;
                 }
+                self.refresh_active_rdp_states();
                 if self.last_scan_instant.elapsed() > Duration::from_secs(15) {
                     self.scan_local_vms(ctx.clone(), true);
                 }
+            } else if self.last_rdp_poll_instant.elapsed() >= Duration::from_secs(2) {
+                self.refresh_active_rdp_states();
+            }
+            if self.store.vms.iter().any(|v| self.vm_run_state(v).is_running()) {
+                ctx.request_repaint_after(Duration::from_secs(2));
             }
             self.unfocused_since = None;
             self.background_trim_done = false;

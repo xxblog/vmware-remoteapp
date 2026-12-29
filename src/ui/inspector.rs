@@ -34,6 +34,7 @@ enum InspectorAction {
     LaunchDesktopVmware { vm_idx: usize },
     Power { vm_idx: usize, action: VmPowerAction },
     ConfirmPowerOffHard { vm_idx: usize },
+    DisconnectRdp { vm_idx: usize },
     SnoozeIdle { vm_idx: usize },
     OpenOrRunHealth { vm_idx: usize, has_existing: bool },
     RefreshLocalVms,
@@ -333,6 +334,10 @@ fn apply_inspector_action(
         InspectorAction::ConfirmPowerOffHard { vm_idx } => {
             let vm = app.store.vms[vm_idx].clone();
             app.confirm_dialog = Some(ConfirmAction::PowerOffHard { vm });
+        }
+        InspectorAction::DisconnectRdp { vm_idx } => {
+            let vm = app.store.vms[vm_idx].clone();
+            app.disconnect_rdp_for_vm(vm, ctx.clone());
         }
         InspectorAction::SnoozeIdle { vm_idx } => {
             let vid = app.store.vms[vm_idx].id.clone();
@@ -762,6 +767,11 @@ fn ui_vm_control_card(
             ui.add_space(10.0);
             ui_vm_power_matrix(ui, card_inner_w, vm_idx, state, vm_busy, action);
 
+            if state.is_running() && app.has_active_rdp(&vm.id) {
+                ui.add_space(9.0);
+                ui_vm_remote_session_row(ui, card_inner_w, vm_idx, vm_busy, action);
+            }
+
             if state.is_running() {
                 if let Some(cd) = app.idle_countdown_for(&vm.id) {
                     let mins_left = (cd.remaining_secs.saturating_add(59) / 60).max(1);
@@ -832,6 +842,88 @@ fn ui_vm_control_card(
         });
 }
 
+/// 已建立远程连接时的极简控制行（未连接时隐藏，保持右侧栏清爽）：
+/// 左侧显示绿点 + 「远程已连接」，右侧为紧凑「断开连接」实体按钮。
+fn ui_vm_remote_session_row(
+    ui: &mut egui::Ui,
+    card_inner_w: f32,
+    vm_idx: usize,
+    vm_busy: bool,
+    action: &mut Option<InspectorAction>,
+) {
+    let disc_w = if i18n::is_en() { 78.0_f32 } else { 68.0_f32 };
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(card_inner_w, 26.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let can_disc = !vm_busy;
+            let (br, bresp) = ui.allocate_exact_size(
+                egui::vec2(disc_w, 24.0),
+                if can_disc {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            let bresp = if can_disc {
+                bresp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                bresp
+            }
+            .on_hover_text(tr(
+                "断开宿主机远程连接（不挂起也不关机虚拟机）",
+                "Disconnect host remote session without suspending or shutting down the VM",
+            ));
+            let (bg, border, fg) = if !can_disc {
+                (CmdPalette::DISABLED_SURFACE, CmdPalette::BORDER, CmdPalette::TEXT_3)
+            } else if bresp.hovered() {
+                (
+                    CmdPalette::SURFACE_HOVER,
+                    CmdPalette::BORDER_STRONG,
+                    CmdPalette::TEXT_1,
+                )
+            } else {
+                (CmdPalette::SURFACE_BTN, CmdPalette::BORDER, CmdPalette::TEXT_2)
+            };
+            ui.painter()
+                .rect(br, egui::Rounding::same(6.0), bg, egui::Stroke::new(1.0_f32, border));
+            ui.painter().text(
+                br.center(),
+                egui::Align2::CENTER_CENTER,
+                tr("断开连接", "Disconnect"),
+                egui::FontId::proportional(11.0),
+                fg,
+            );
+            if can_disc && bresp.clicked() {
+                *action = Some(InspectorAction::DisconnectRdp { vm_idx });
+            }
+
+            let left_w = ui.available_width().max(54.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dr, _) =
+                        ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 2.8, CmdPalette::GREEN);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tr("远程已连接", "Connected"))
+                                .size(11.0)
+                                .color(CmdPalette::TEXT_2),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        },
+    );
+}
+
 fn ui_vm_power_matrix(
     ui: &mut egui::Ui,
     card_inner_w: f32,
@@ -861,14 +953,18 @@ fn ui_vm_power_matrix(
                 tile_w,
                 CmdIcon::Play,
                 if suspended {
-                    tr("后台恢复", "Resume")
+                    tr("静默唤醒", "Resume")
                 } else {
-                    tr("后台开机", "Headless")
+                    tr("静默开机", "Headless")
                 },
                 CmdPalette::GREEN,
                 !vm_busy && !missing,
             )
-            .on_hover_text(tr("后台无窗口启动虚拟机", "Start VM headless in background"))
+            .on_hover_text(if suspended {
+                tr("后台无窗口唤醒挂起中的虚拟机", "Resume suspended VM in background")
+            } else {
+                tr("后台无窗口启动虚拟机", "Start VM headless in background")
+            })
             .clicked()
             {
                 *action = Some(InspectorAction::Power {
@@ -881,14 +977,18 @@ fn ui_vm_power_matrix(
                 tile_w,
                 CmdIcon::WindowPlay,
                 if suspended {
-                    tr("窗口恢复", "GUI Resume")
+                    tr("窗口唤醒", "GUI Resume")
                 } else {
                     tr("窗口开机", "Start GUI")
                 },
                 CmdPalette::TEXT_1,
                 !vm_busy && !missing,
             )
-            .on_hover_text(tr("以 VMware 桌面窗口模式启动", "Start VM with VMware GUI window"))
+            .on_hover_text(if suspended {
+                tr("显示 VMware 窗口并唤醒虚拟机", "Resume VM with VMware GUI window")
+            } else {
+                tr("以 VMware 桌面窗口模式启动", "Start VM with VMware GUI window")
+            })
             .clicked()
             {
                 *action = Some(InspectorAction::Power {

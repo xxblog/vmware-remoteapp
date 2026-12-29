@@ -649,11 +649,13 @@ fn ui_tray_autostart_card(
     let mut req_autostart_toggle: Option<bool> = None;
     let mut req_autostart_silent_toggle: Option<bool> = None;
     let mut req_auto_update_toggle: Option<bool> = None;
+    let mut req_auto_tray_refresh_toggle: Option<bool> = None;
     let cur_lang = app.store.language;
     let tray_on = app.store.minimize_to_tray;
     let autostart_on = app.store.autostart_enabled;
     let autostart_silent = app.store.autostart_silent;
     let auto_check_updates = app.store.auto_check_updates;
+    let auto_refresh_guest_tray = app.store.auto_refresh_guest_tray;
 
     card_frame(
         ui,
@@ -839,6 +841,42 @@ fn ui_tray_autostart_card(
                 .size(11.5)
                 .color(CmdPalette::TEXT_3),
             );
+
+            ui.add_space(10.0);
+            draw_hairline_divider(ui, card_inner_w);
+            ui.add_space(10.0);
+
+            // 5) 同步虚拟机托盘图标（默认关闭）
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "同步虚拟机托盘图标",
+                        "Sync Guest Tray Icons",
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(CmdPalette::TEXT_1),
+                )
+                .on_hover_text(tr(
+                    "RemoteApp 模式下虚拟机不会启动桌面进程，部分常驻托盘的应用首次打开可能不会出现在宿主机右下角；开启后会在建立连接后 60 秒内自动刷新托盘区，断开连接后自动停止。",
+                    "In RemoteApp mode the guest desktop does not start, so some tray apps may not show host tray icons on first launch. When enabled, automatically refreshes the guest tray within 60s after connecting.",
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut sw = auto_refresh_guest_tray;
+                    if cmd_switch(ui, &mut sw, CmdPalette::GREEN).clicked() {
+                        req_auto_tray_refresh_toggle = Some(sw);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr(
+                    "因 RemoteApp 不启动虚拟机桌面，部分驻留托盘的应用可能不显示图标；开启后启动应用时会自动刷新托盘区使其正常同步（虚拟机内杀软可能误报）",
+                    "RemoteApp skips the guest desktop, so some tray apps may miss their icons; when enabled, refreshes the guest tray on launch to sync them (guest antivirus may flag it)",
+                ))
+                .size(11.5)
+                .color(CmdPalette::TEXT_3),
+            );
         },
     );
 
@@ -856,6 +894,9 @@ fn ui_tray_autostart_card(
     }
     if let Some(en) = req_auto_update_toggle {
         app.set_auto_check_updates(en);
+    }
+    if let Some(en) = req_auto_tray_refresh_toggle {
+        app.set_auto_refresh_guest_tray(en);
     }
 }
 

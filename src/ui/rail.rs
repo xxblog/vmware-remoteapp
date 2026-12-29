@@ -336,12 +336,12 @@ fn ui_rail_vm_context_menu(
         if !running {
             let can_start = !row.vm_busy && !missing;
             let headless_lbl = if suspended {
-                tr("后台恢复", "Resume Headless")
+                tr("静默唤醒", "Resume Headless")
             } else {
-                tr("后台开机", "Start Headless")
+                tr("静默开机", "Start Headless")
             };
             let gui_lbl = if suspended {
-                tr("窗口恢复", "Resume in Window")
+                tr("窗口唤醒", "Resume in Window")
             } else {
                 tr("窗口开机", "Start in Window")
             };

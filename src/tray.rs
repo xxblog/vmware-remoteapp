@@ -314,6 +314,11 @@ pub enum TrayEvent {
         vm_id: String,
         ip: Option<String>,
     },
+    RdpDisconnected {
+        vm_id: String,
+        vm_name: String,
+        count: usize,
+    },
     BatchPowerDone(Result<String, String>),
     StatesRefreshed {
         states: HashMap<String, VmRunState>,
@@ -339,6 +344,10 @@ enum TrayMenuAction {
     },
     LaunchDesktop {
         vm_id: String,
+    },
+    DisconnectRdp {
+        target: TrayPowerTarget,
+        vm_name: String,
     },
     VmPower {
         target: TrayPowerTarget,
@@ -383,6 +392,7 @@ fn format_tray_tooltip(running_count: usize) -> String {
 fn build_tray_menu_spec(
     snap: &TraySnapshot,
     main_visible: bool,
+    active_mstsc: &std::collections::HashSet<(std::net::Ipv4Addr, u16)>,
     mut icon_cache: Option<&mut TrayAppIconCache>,
 ) -> (Vec<TrayMenuItem>, Vec<(u32, TrayMenuAction)>) {
     let mut root_items = Vec::new();
@@ -497,6 +507,35 @@ fn build_tray_menu_spec(
             }
 
             sub_items.push(TrayMenuItem::Separator);
+            if vm.state == VmRunState::Running {
+                let connected = vm
+                    .last_ip
+                    .trim()
+                    .parse::<std::net::Ipv4Addr>()
+                    .map(|ip| active_mstsc.contains(&(ip, vm.rdp_port)))
+                    .unwrap_or(false);
+                if connected {
+                    let disc_id = alloc(TrayMenuAction::DisconnectRdp {
+                        target: TrayPowerTarget {
+                            vm_id: vm.vm_id.clone(),
+                            vmx_path: vm.vmx_path.clone(),
+                            last_ip: vm.last_ip.clone(),
+                            rdp_port: vm.rdp_port,
+                        },
+                        vm_name: vm.name.clone(),
+                    });
+                    sub_items.push(TrayMenuItem::Action {
+                        id: disc_id,
+                        label: tr("断开连接", "Disconnect").into(),
+                        icon: None,
+                        starred: false,
+                        enabled: true,
+                        is_default: false,
+                        danger: false,
+                    });
+                    sub_items.push(TrayMenuItem::Separator);
+                }
+            }
             let power_entries: &[(&str, VmPowerAction)] = match vm.state {
                 VmRunState::Running => &[
                     (tr("挂起", "Suspend"), VmPowerAction::Suspend),
@@ -504,11 +543,11 @@ fn build_tray_menu_spec(
                     (tr("重启", "Restart"), VmPowerAction::Restart),
                 ],
                 VmRunState::Suspended => &[
-                    (tr("后台恢复", "Resume Headless"), VmPowerAction::StartHeadless),
-                    (tr("窗口恢复", "Resume in Window"), VmPowerAction::StartGui),
+                    (tr("静默唤醒", "Resume Headless"), VmPowerAction::StartHeadless),
+                    (tr("窗口唤醒", "Resume in Window"), VmPowerAction::StartGui),
                 ],
                 VmRunState::Stopped => &[
-                    (tr("后台开机", "Start Headless"), VmPowerAction::StartHeadless),
+                    (tr("静默开机", "Start Headless"), VmPowerAction::StartHeadless),
                     (tr("窗口开机", "Start in Window"), VmPowerAction::StartGui),
                 ],
                 VmRunState::Missing => &[],
@@ -1018,6 +1057,35 @@ fn collect_peer_running_endpoints(
         .unwrap_or_default()
 }
 
+fn dispatch_tray_disconnect_rdp(
+    state: &TrayThreadState,
+    custom_vmrun: String,
+    target: TrayPowerTarget,
+    vm_name: String,
+) {
+    let snap = state.snapshot.clone();
+    let tx = state.event_tx.clone();
+    let ctx = state.ctx.clone();
+    let main_window_visible = state.main_window_visible.clone();
+    let main_hwnd = state.main_hwnd;
+    thread::spawn(move || {
+        let peers = collect_peer_running_endpoints(&snap, &target.vm_id);
+        let count = vmware_bridge::disconnect_vm_rdp_sessions(
+            &custom_vmrun,
+            &target.vmx_path,
+            &target.last_ip,
+            target.rdp_port,
+            &peers,
+        );
+        let _ = tx.send(TrayEvent::RdpDisconnected {
+            vm_id: target.vm_id,
+            vm_name,
+            count,
+        });
+        win_api::wake_ui_for_state_event(&ctx, &main_window_visible, Some(main_hwnd));
+    });
+}
+
 fn dispatch_tray_power(
     state: &TrayThreadState,
     custom_vmrun: String,
@@ -1211,6 +1279,9 @@ unsafe fn execute_tray_menu_action(
         TrayMenuAction::LaunchDesktop { vm_id } => {
             spawn_self_cli(&["--desktop", &vm_id]);
         }
+        TrayMenuAction::DisconnectRdp { target, vm_name } => {
+            dispatch_tray_disconnect_rdp(state, custom_vmrun_path.to_string(), target, vm_name);
+        }
         TrayMenuAction::VmPower { target, action } => {
             dispatch_tray_power(state, custom_vmrun_path.to_string(), target, action);
         }
@@ -1328,7 +1399,13 @@ unsafe fn show_tray_context_menu(hwnd: *mut c_void, state_ptr: *mut TrayThreadSt
             state.seen_icon_cache_epoch = cur_icon_epoch;
         }
         sync_tray_icon_appearance(hwnd, state);
-        build_tray_menu_spec(&snap, main_visible, Some(&mut state.app_icon_cache))
+        let active_mstsc = win_api::list_active_mstsc_endpoints();
+        build_tray_menu_spec(
+            &snap,
+            main_visible,
+            &active_mstsc,
+            Some(&mut state.app_icon_cache),
+        )
     };
     let chosen = show_dark_popup_menu(hwnd, &items);
 
@@ -1673,7 +1750,8 @@ mod tests {
         let snap2 = TraySnapshot::from_store(&store, &state_map);
         let quick2 = snap2.quick_launch_apps(8);
         assert!(quick2.is_empty());
-        let (items_unpinned, _) = build_tray_menu_spec(&snap2, true, None);
+        let empty_mstsc = std::collections::HashSet::new();
+        let (items_unpinned, _) = build_tray_menu_spec(&snap2, true, &empty_mstsc, None);
         assert!(!items_unpinned
             .iter()
             .any(|it| matches!(it, TrayMenuItem::ScrollGroup { .. })));
@@ -1690,6 +1768,7 @@ mod tests {
     fn test_build_tray_menu_spec_multi_vm_truncation_missing_and_suspend_all() {
         let mut store = AppStore::default();
         let mut vm1 = VmRecord::from_vmx("Win11".into(), r"D:\w11.vmx".into(), "Win11".into());
+        vm1.last_ip = "10.0.0.1".into();
         for i in 0..20 {
             vm1.published_apps.push(PublishedApp {
                 alias: format!("app_{:02}", i),
@@ -1714,7 +1793,9 @@ mod tests {
         assert_eq!(snap.running_vm_count(), 1);
         assert!(format_tray_tooltip(1).contains('1'));
         assert_eq!(format_tray_tooltip(0), TRAY_TOOLTIP);
-        let (items, actions) = build_tray_menu_spec(&snap, true, None);
+        let mut active_mstsc = std::collections::HashSet::new();
+        active_mstsc.insert((std::net::Ipv4Addr::new(10, 0, 0, 1), 3389));
+        let (items, actions) = build_tray_menu_spec(&snap, true, &active_mstsc, None);
 
         // 顶部显隐项：显示主窗口（默认加粗项）
         assert!(matches!(
@@ -1774,7 +1855,16 @@ mod tests {
                 if label == tr("VMX 文件缺失", "VMX Missing")
         )));
 
-        // 应包含全部挂起 (1)、全部关机 (1) 与红色退出程序
+        // 应包含运行中且已连接 VM 的「断开连接」动作、全部挂起 (1)、全部关机 (1) 与红色退出
+        assert!(actions
+            .iter()
+            .any(|(_, a)| matches!(a, TrayMenuAction::DisconnectRdp { .. })));
+        // 未检测到活跃远程连接时应隐藏「断开连接」，保持菜单极简
+        let no_mstsc = std::collections::HashSet::new();
+        let (_, actions_no_rdp) = build_tray_menu_spec(&snap, true, &no_mstsc, None);
+        assert!(!actions_no_rdp
+            .iter()
+            .any(|(_, a)| matches!(a, TrayMenuAction::DisconnectRdp { .. })));
         assert!(actions
             .iter()
             .any(|(_, a)| matches!(a, TrayMenuAction::SuspendAllRunning(t) if t.len() == 1)));
@@ -1791,7 +1881,8 @@ mod tests {
         // 状态更新与隐藏态验证
         snap.set_vm_state_by_id(&vm1_id, VmRunState::Suspended);
         assert_eq!(snap.running_vm_count(), 0);
-        let (items_hidden, actions_hidden) = build_tray_menu_spec(&snap, false, None);
+        let empty_mstsc = std::collections::HashSet::new();
+        let (items_hidden, actions_hidden) = build_tray_menu_spec(&snap, false, &empty_mstsc, None);
         assert!(matches!(
             &items_hidden[0],
             TrayMenuItem::Action { label, .. } if label == tr("显示主窗口", "Show Main Window")

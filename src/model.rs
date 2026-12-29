@@ -145,6 +145,9 @@ pub struct AppStore {
     /// 是否已完成旧桌面快捷方式向固定启动副本的一次性迁移（避免每次冷启动拉起 PowerShell 扫桌面）
     #[serde(default)]
     pub shortcuts_migrated_to_stable: bool,
+    /// 启动 RemoteApp 建连后 60 秒内自动补刷虚拟机托盘图标（缓解 QQ/微信等偶发不显示，默认关闭）
+    #[serde(default)]
+    pub auto_refresh_guest_tray: bool,
 }
 
 impl Default for AppStore {
@@ -166,6 +169,7 @@ impl Default for AppStore {
             last_update_check_ts: 0,
             skipped_update_version: String::new(),
             shortcuts_migrated_to_stable: false,
+            auto_refresh_guest_tray: false,
         }
     }
 }
@@ -1239,6 +1243,7 @@ mod tests {
         assert!(!parsed.minimize_to_tray);
         assert!(!parsed.autostart_enabled);
         assert!(parsed.autostart_silent);
+        assert!(!parsed.auto_refresh_guest_tray);
     }
 
     #[test]
